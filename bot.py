@@ -20,7 +20,13 @@ import urllib.request
 from datetime import datetime, timedelta, timezone
 from pathlib import Path
 
-from telegram import InlineKeyboardButton, InlineKeyboardMarkup, Update
+from telegram import (
+    BotCommand,
+    BotCommandScopeChat,
+    InlineKeyboardButton,
+    InlineKeyboardMarkup,
+    Update,
+)
 from telegram.constants import ChatAction
 from telegram.ext import (
     Application,
@@ -1010,10 +1016,38 @@ async def handle_text(update: Update, context: ContextTypes.DEFAULT_TYPE) -> Non
     await _ai_answer(msg, msg.text, dev)
 
 
+COMMANDS_EN = [
+    BotCommand("keybox", "Download a Strong keybox"),
+    BotCommand("check", "Check your keybox.xml (Strong / Revoked)"),
+    BotCommand("status", "Check hub status"),
+    BotCommand("list", "List available keyboxes"),
+    BotCommand("help", "Show help"),
+]
+
+COMMANDS_ID = [
+    BotCommand("keybox", "Download keybox Strong"),
+    BotCommand("check", "Cek keybox.xml kamu (Strong / Revoked)"),
+    BotCommand("status", "Cek status hub"),
+    BotCommand("list", "Daftar keybox yang tersedia"),
+    BotCommand("help", "Tampilkan bantuan"),
+    BotCommand("stats", "Status bot (Dev)"),
+    BotCommand("users", "Daftar pengguna (Dev)"),
+]
+
+
+async def _post_init(app: Application) -> None:
+    """Daftarkan menu perintah '/' ke Telegram (EN default, ID untuk privat Dev)."""
+    await app.bot.set_my_commands(COMMANDS_EN)
+    if ADMIN_ID:
+        await app.bot.set_my_commands(
+            COMMANDS_ID, scope=BotCommandScopeChat(chat_id=ADMIN_ID)
+        )
+
+
 def main() -> None:
     if not TELEGRAM_BOT_TOKEN:
         raise SystemExit("TELEGRAM_BOT_TOKEN belum diisi di .env")
-    app = Application.builder().token(TELEGRAM_BOT_TOKEN).build()
+    app = Application.builder().token(TELEGRAM_BOT_TOKEN).post_init(_post_init).build()
     app.add_handler(CommandHandler(["start", "bantuan"], cmd_start))
     app.add_handler(CommandHandler("help", cmd_help))
     app.add_handler(CommandHandler("status", cmd_status))

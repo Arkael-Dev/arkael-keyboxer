@@ -15,6 +15,7 @@ Free, no payment. English for users, Indonesian for the Dev.
 - **AI answers** — any question about keyboxes / Play Integrity is answered by Arkael AI (keybox topics only). Private chat + group tags/replies.
 - **Groups** — add the bot to a group: `/keybox` and `/status` work there; the bot answers when tagged or replied to. Disable privacy mode in @BotFather (`/setprivacy` → Disable) so it sees group messages without a tag.
 - **Dev (Indonesian)** — welcome, menu, and `/stats` in Indonesian; `/users` lists bot users (private & groups).
+- **Command menu** — the bot registers its `/` command list on startup (English by default, Indonesian in the Dev's private chat).
 
 ## Keybox Hub API
 
