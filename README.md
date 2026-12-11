@@ -8,7 +8,8 @@ Free, no payment. English for users, Indonesian for the Dev.
 
 ## Features
 
-- **Download Keybox** — RKP (Strong, recommended) or HW (Hardware OEM) profiles, sent as `.xml` files. Also `/keybox [rkp|hw]` or `/keybox <id>`.
+- **Download Keybox** — RKP (Strong, recommended) or HW (Hardware OEM) profiles, sent as `.xml` files. Also `/keybox [rkp|hw]` or `/keybox <id>`. **Limit: 3 downloads per user per day** (private + groups combined, reset 00:00 WIB; Dev unlimited, configurable with `MAX_DL_PER_DAY`).
+- **Check Keybox** — send your `keybox.xml` (menu or `/check`) and the bot checks it against Google's latest revocation data: 🟢 STRONG, 🟡 DEVICE, or 🔴 REVOKED. A valid keybox is added to the hub (same as uploading on the site); a revoked one is rejected.
 - **Status** — hub status: 🟢 Strong, 🟡 Device, 🔴 Revoked, total, last check. Also `/status`.
 - **List** — available keyboxes with status, tap to download. Also `/list`.
 - **AI answers** — any question about keyboxes / Play Integrity is answered by Arkael AI (keybox topics only). Private chat + group tags/replies.
@@ -36,7 +37,16 @@ cd /opt/keyboxer
 bash install.sh
 ```
 
-`install.sh` asks for the Telegram bot token (from @BotFather), the Dev Telegram ID, and the Keybox API URL. Then it enables the `keyboxer` systemd service.
+`install.sh` asks for nothing — it finishes on its own. Enter the bot token
+manually afterwards, in an interactive SSH session:
+
+```bash
+ssh -p 8023 root@45.198.11.155
+cd /opt/keyboxer && bash set-token.sh
+```
+
+Paste the token from @BotFather when asked, then Enter. Or pass the token
+directly to the installer: `bash install.sh <TOKEN>`.
 
 Update:
 
@@ -50,6 +60,7 @@ cd /opt/keyboxer && git pull && systemctl restart keyboxer && systemctl is-activ
 | --- | --- | --- |
 | `TELEGRAM_BOT_TOKEN` | Bot token from @BotFather | (required) |
 | `ADMIN_ID` | Dev Telegram user ID | `8575335581` |
+| `MAX_DL_PER_DAY` | Download limit per user per day (private + groups) | `3` |
 | `KEYBOX_API_URL` | Keybox Hub API base URL | `https://keybox.hzzmonet.io.vn` |
 | `KEYBOX_API_KEY` | Keybox Hub API token (optional) | (empty) |
 | `ARKAEL_AI_URL` | Arkael AI endpoint (OpenAI-compatible) | `https://arkaelcliper.us.ci/v1/chat/completions` |

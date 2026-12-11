@@ -62,10 +62,12 @@ AI_MAX_TOKENS = int(os.environ.get("AI_MAX_TOKENS", "300"))
 AI_TIMEOUT = int(os.environ.get("AI_TIMEOUT", "30"))
 
 MAX_LIST = 8
+MAX_DOWNLOADS_PER_DAY = int(os.environ.get("MAX_DL_PER_DAY", "3"))
 
 HELP_TEXT_EN = (
     "Send /keybox to download a Strong keybox, or use the menu below.\n\n"
     "- /keybox [rkp|hw] — download a keybox (default: RKP Strong)\n"
+    "- /check — check your keybox.xml (Strong / Revoked)\n"
     "- /status — check hub status (Strong / Revoked)\n"
     "- /list — list available keyboxes\n"
     "- /help — this help\n\n"
@@ -76,6 +78,7 @@ HELP_TEXT_EN = (
 HELP_TEXT_ID = (
     "Kirim /keybox untuk download keybox Strong, atau pakai menu di bawah.\n\n"
     "- /keybox [rkp|hw] — download keybox (default: RKP Strong)\n"
+    "- /check — cek keybox.xml kamu (Strong / Revoked)\n"
     "- /status — cek status hub (Strong / Revoked)\n"
     "- /list — daftar keybox yang tersedia\n"
     "- /help — bantuan ini\n\n"
@@ -106,6 +109,7 @@ def _fresh_data() -> dict:
         "date": _today(),
         "downloads_today": 0,
         "downloads_all": 0,
+        "dl_users": {},
         "profiles": {},
         "groups": {},
     }
@@ -123,6 +127,9 @@ def _load_data() -> dict:
     if base.get("date") != _today():
         base["date"] = _today()
         base["downloads_today"] = 0
+        base["dl_users"] = {}
+    if not isinstance(base.get("dl_users"), dict):
+        base["dl_users"] = {}
     return base
 
 
@@ -172,7 +179,19 @@ def _record_download(user_id: int) -> None:
     _refresh_data()
     _DATA["downloads_today"] += 1
     _DATA["downloads_all"] += 1
+    dl = _DATA.get("dl_users") or {}
+    dl[str(user_id)] = dl.get(str(user_id), 0) + 1
+    _DATA["dl_users"] = dl
     _save_data()
+
+
+def _downloads_left(user_id: int) -> int:
+    """Sisa download hari ini untuk user (Dev: unlimited)."""
+    if _is_dev(user_id):
+        return 10 ** 9
+    _refresh_data()
+    used = (_DATA.get("dl_users") or {}).get(str(user_id), 0)
+    return max(0, MAX_DOWNLOADS_PER_DAY - used)
 
 
 # ---------------------------------------------------------------- Keybox Hub API
@@ -215,6 +234,119 @@ def _api_download(profile: str | None = None, kb_id: int | None = None) -> tuple
     else:
         path = "/api/download"
     return _api_request(path)
+
+
+def _post_multipart(path: str, filename: str, data: bytes) -> tuple[int, bytes]:
+    """POST multipart file ke Keybox Hub (cek keybox via /api/upload)."""
+    boundary = "----arkaelkeyboxer" + secrets.token_hex(8)
+    head = (
+        f"--{boundary}\r\n"
+        f'Content-Disposition: form-data; name="files"; filename="{filename}"\r\n'
+        f"Content-Type: application/octet-stream\r\n\r\n"
+    ).encode("utf-8")
+    tail = f"\r\n--{boundary}--\r\n".encode("utf-8")
+    headers = {
+        "User-Agent": UA,
+        "Content-Type": f"multipart/form-data; boundary={boundary}",
+    }
+    if KEYBOX_API_KEY:
+        headers["Authorization"] = f"Bearer {KEYBOX_API_KEY}"
+    req = urllib.request.Request(
+        KEYBOX_API_URL + path, data=head + data + tail, headers=headers, method="POST"
+    )
+    try:
+        with urllib.request.urlopen(req, timeout=60) as resp:
+            return resp.status, resp.read()
+    except urllib.error.HTTPError as e:
+        try:
+            return e.code, e.read()
+        except Exception:
+            return e.code, b""
+    except Exception:
+        log.exception("Keybox API gagal: %s", path)
+        return 0, b""
+
+
+def _api_check_keybox(filename: str, data: bytes) -> dict | None:
+    """Cek keybox.xml ke hub. Kembalikan dict hasil (+ _http) atau None (gagal jaringan)."""
+    code, body = _post_multipart("/api/upload", filename, data)
+    if code == 0:
+        return None
+    try:
+        result = json.loads(body.decode("utf-8"))
+        result = result if isinstance(result, dict) else {}
+    except Exception:
+        result = {}
+    result["_http"] = code
+    return result
+
+
+def _check_text(result: dict | None, dev: bool) -> str:
+    if result is None:
+        if dev:
+            return "Keybox Hub — OFFLINE 🔴\n\nAPI tidak bisa dihubungi. Coba lagi nanti."
+        return "Keybox Hub — OFFLINE 🔴\n\nThe API is unreachable. Please try again later."
+    code = result.get("_http", 0)
+    if code == 429:
+        if dev:
+            return "Hub sedang sibuk (rate limit). Coba lagi sebentar lagi."
+        return "The hub is busy (rate limit). Please try again in a bit."
+    if code == 503:
+        if dev:
+            return "Hub tidak bisa memverifikasi saat ini. Coba lagi nanti."
+        return "The hub cannot verify right now. Please try again later."
+    status = str(result.get("status") or "").lower()
+    if not status:
+        err = result.get("error") or result.get("message") or "unknown error"
+        if dev:
+            return f"Bukan file keybox yang valid: {err}"
+        return f"Not a valid keybox file: {err}"
+    emoji = _status_emoji(status)
+    label = {"strong": "STRONG", "device": "DEVICE", "banned": "REVOKED"}.get(
+        status, status.upper()
+    )
+    did = str(result.get("deviceId") or "?")
+    algo = str(result.get("algorithm") or "?").upper()
+    if dev:
+        lines = [f"{emoji} {label}", f"Device ID: {did}", f"Algoritma: {algo}"]
+        if status == "banned":
+            lines.append("Keybox ini sudah dicabut (revoked) oleh Google.")
+        elif result.get("skipped"):
+            lines.append("Keybox ini sudah ada di hub.")
+        elif result.get("isNew"):
+            lines.append("Keybox valid dan sudah ditambahkan ke hub.")
+        else:
+            lines.append("Keybox valid.")
+        return "\n".join(lines)
+    lines = [f"{emoji} {label}", f"Device ID: {did}", f"Algorithm: {algo}"]
+    if status == "banned":
+        lines.append("This keybox was revoked by Google.")
+    elif result.get("skipped"):
+        lines.append("This keybox is already in the hub.")
+    elif result.get("isNew"):
+        lines.append("Valid keybox — it has been added to the hub.")
+    else:
+        lines.append("Valid keybox.")
+    return "\n".join(lines)
+
+
+# Pengguna yang menekan menu Cek Keybox (berlaku 10 menit).
+_CHECK_ARMED: dict[tuple[int, int], float] = {}
+CHECK_ARM_SECONDS = 600
+
+
+def _arm_check(chat_id: int, user_id: int) -> None:
+    _CHECK_ARMED[(chat_id, user_id)] = time.time()
+
+
+def _check_armed(chat_id: int, user_id: int) -> bool:
+    ts = _CHECK_ARMED.get((chat_id, user_id))
+    if ts is None:
+        return False
+    if time.time() - ts > CHECK_ARM_SECONDS:
+        _CHECK_ARMED.pop((chat_id, user_id), None)
+        return False
+    return True
 
 
 def _status_emoji(status: str) -> str:
@@ -428,17 +560,19 @@ def _menu_keyboard(user_id: int) -> InlineKeyboardMarkup:
     if dev:
         rows = [
             [InlineKeyboardButton("Unduh Keybox", callback_data="menu:download"),
-             InlineKeyboardButton("Status", callback_data="menu:status")],
-            [InlineKeyboardButton("Daftar Keybox", callback_data="menu:list"),
-             InlineKeyboardButton("Bantuan", callback_data="menu:help")],
+             InlineKeyboardButton("Cek Keybox", callback_data="menu:check")],
+            [InlineKeyboardButton("Status", callback_data="menu:status"),
+             InlineKeyboardButton("Daftar Keybox", callback_data="menu:list")],
+            [InlineKeyboardButton("Bantuan", callback_data="menu:help")],
             [InlineKeyboardButton("Status Bot", callback_data="menu:statusbot")],
         ]
     else:
         rows = [
             [InlineKeyboardButton("Download Keybox", callback_data="menu:download"),
-             InlineKeyboardButton("Status", callback_data="menu:status")],
-            [InlineKeyboardButton("List Keyboxes", callback_data="menu:list"),
-             InlineKeyboardButton("Help", callback_data="menu:help")],
+             InlineKeyboardButton("Check Keybox", callback_data="menu:check")],
+            [InlineKeyboardButton("Status", callback_data="menu:status"),
+             InlineKeyboardButton("List Keyboxes", callback_data="menu:list")],
+            [InlineKeyboardButton("Help", callback_data="menu:help")],
         ]
     return InlineKeyboardMarkup(rows)
 
@@ -589,6 +723,15 @@ async def cmd_list(update: Update, context: ContextTypes.DEFAULT_TYPE) -> None:
 async def _send_keybox(target_msg, user_id: int, profile: str | None = None,
                        kb_id: int | None = None, dev: bool = False) -> None:
     """Download keybox dari hub lalu kirim sebagai dokumen."""
+    if not dev and _downloads_left(user_id) <= 0:
+        await target_msg.reply_text(
+            f"Batas download harian tercapai ({MAX_DOWNLOADS_PER_DAY}/hari). "
+            "Coba lagi besok."
+            if dev else
+            f"Daily download limit reached ({MAX_DOWNLOADS_PER_DAY}/day). "
+            "Try again tomorrow."
+        )
+        return
     if kb_id is not None:
         fname = f"keybox_{kb_id}.xml"
         code, body = await asyncio.to_thread(_api_download, None, kb_id)
@@ -686,10 +829,27 @@ async def menu_callback(update: Update, context: ContextTypes.DEFAULT_TYPE) -> N
                 "Back" if not dev else "Kembali", callback_data="menu:main"
             )],
         ]
-        text = (
-            "Choose a profile:" if not dev else "Pilih profile:"
-        )
+        if dev:
+            text = "Pilih profile:\nSisa download hari ini: Unlimited (Dev)"
+        else:
+            text = (
+                "Choose a profile:\n"
+                f"Downloads left today: {_downloads_left(user.id)}/{MAX_DOWNLOADS_PER_DAY}"
+            )
         await query.edit_message_text(text, reply_markup=InlineKeyboardMarkup(rows))
+    elif kind == "check":
+        _arm_check(query.message.chat.id, user.id)
+        if dev:
+            text = (
+                "Kirim file keybox.xml kamu ke sini, saya cek: "
+                "🟢 STRONG atau 🔴 REVOKED."
+            )
+        else:
+            text = (
+                "Send your keybox.xml file here and I will check it: "
+                "🟢 STRONG or 🔴 REVOKED."
+            )
+        await query.edit_message_text(text, reply_markup=_menu_keyboard(user.id))
     elif kind == "status":
         status = await asyncio.to_thread(_api_status)
         await query.edit_message_text(
@@ -771,6 +931,57 @@ async def kb_callback(update: Update, context: ContextTypes.DEFAULT_TYPE) -> Non
     )
 
 
+async def cmd_check(update: Update, context: ContextTypes.DEFAULT_TYPE) -> None:
+    msg = update.message
+    _track_user(msg.from_user, msg.chat)
+    dev = _is_dev(msg.from_user.id)
+    _arm_check(msg.chat.id, msg.from_user.id)
+    if dev:
+        await msg.reply_text(
+            "Kirim file keybox.xml kamu ke sini, saya cek: 🟢 STRONG atau 🔴 REVOKED."
+        )
+    else:
+        await msg.reply_text(
+            "Send your keybox.xml file here and I will check it: 🟢 STRONG or 🔴 REVOKED."
+        )
+
+
+async def handle_document(update: Update, context: ContextTypes.DEFAULT_TYPE) -> None:
+    msg = update.message
+    if msg is None or not getattr(msg, "document", None):
+        return
+    _track_user(msg.from_user, msg.chat)
+    dev = _is_dev(msg.from_user.id)
+    is_group = msg.chat.type in ("group", "supergroup")
+    name = (msg.document.file_name or "").lower()
+    if not (name.endswith(".xml") or name.endswith(".zip")):
+        return
+    # Di grup hanya bila user sudah menekan menu Cek Keybox;
+    # di privat, file .xml/.zip langsung dicek.
+    if is_group and not _check_armed(msg.chat.id, msg.from_user.id):
+        return
+    if msg.document.file_size and msg.document.file_size > 1_000_000:
+        await msg.reply_text(
+            "File terlalu besar (maks 1 MB)." if dev else "File too large (max 1 MB)."
+        )
+        return
+    _CHECK_ARMED.pop((msg.chat.id, msg.from_user.id), None)
+    await msg.chat.send_action(ChatAction.UPLOAD_DOCUMENT)
+    try:
+        tg_file = await context.bot.get_file(msg.document.file_id)
+        data = bytes(await tg_file.download_as_bytearray())
+    except Exception:
+        log.exception("Gagal unduh file Telegram")
+        await msg.reply_text(
+            "Gagal mengunduh file. Coba lagi." if dev else "Failed to download the file. Try again."
+        )
+        return
+    result = await asyncio.to_thread(
+        _api_check_keybox, msg.document.file_name or "keybox.xml", data
+    )
+    await msg.reply_text(_check_text(result, dev))
+
+
 async def handle_text(update: Update, context: ContextTypes.DEFAULT_TYPE) -> None:
     msg = update.message
     if msg is None or not msg.text:
@@ -808,11 +1019,13 @@ def main() -> None:
     app.add_handler(CommandHandler("status", cmd_status))
     app.add_handler(CommandHandler("list", cmd_list))
     app.add_handler(CommandHandler("keybox", cmd_keybox))
+    app.add_handler(CommandHandler("check", cmd_check))
     app.add_handler(CommandHandler("stats", cmd_stats))
     app.add_handler(CommandHandler("users", cmd_users))
     app.add_handler(CallbackQueryHandler(menu_callback, pattern=r"^menu:"))
     app.add_handler(CallbackQueryHandler(kbdl_callback, pattern=r"^kbdl:"))
     app.add_handler(CallbackQueryHandler(kb_callback, pattern=r"^kb:"))
+    app.add_handler(MessageHandler(filters.Document.ALL, handle_document))
     app.add_handler(MessageHandler(filters.TEXT & ~filters.COMMAND, handle_text))
     log.info("Arkael Keyboxer jalan (API: %s)", KEYBOX_API_URL)
     app.run_polling()

@@ -1,6 +1,8 @@
 #!/bin/bash
 # Install Arkael Keyboxer di VPS (Debian/Ubuntu, root).
-# Jalankan sekali: bash install.sh
+# Token bisa diisi langsung sebagai argumen: bash install.sh <TOKEN>
+# atau nanti manual: bash set-token.sh
+# Tanpa token, install tetap jalan sampai selesai tanpa bertanya.
 set -e
 cd /opt 2>/dev/null || cd /
 apt-get update -y
@@ -14,19 +16,21 @@ python3 -m venv .venv
 .venv/bin/pip install -r requirements.txt
 if [ ! -f .env ]; then
   cp .env.example .env
-  echo ""
-  read -p "Token bot Telegram (dari @BotFather): " TOKEN
-  read -p "ID Telegram Dev [8575335581]: " ADMIN
-  ADMIN=${ADMIN:-8575335581}
-  read -p "API Keybox Hub [https://keybox.hzzmonet.io.vn]: " API
-  API=${API:-https://keybox.hzzmonet.io.vn}
-  sed -i "s|^TELEGRAM_BOT_TOKEN=.*|TELEGRAM_BOT_TOKEN=$TOKEN|" .env
-  sed -i "s|^ADMIN_ID=.*|ADMIN_ID=$ADMIN|" .env
-  sed -i "s|^KEYBOX_API_URL=.*|KEYBOX_API_URL=$API|" .env
+fi
+if [ -n "$1" ]; then
+  sed -i "s|^TELEGRAM_BOT_TOKEN=.*|TELEGRAM_BOT_TOKEN=$1|" .env
 fi
 cp keyboxer.service /etc/systemd/system/keyboxer.service
 systemctl daemon-reload
 systemctl enable keyboxer
-systemctl restart keyboxer
-sleep 3
-systemctl is-active keyboxer
+TOKEN=$(grep "^TELEGRAM_BOT_TOKEN=" .env | cut -d= -f2-)
+if [ -n "$TOKEN" ]; then
+  systemctl restart keyboxer
+  sleep 3
+  systemctl is-active keyboxer
+else
+  echo ""
+  echo "Token bot belum diisi. Masukkan manual:"
+  echo "  cd /opt/keyboxer && bash set-token.sh"
+  echo "Lalu cek: systemctl is-active keyboxer"
+fi
