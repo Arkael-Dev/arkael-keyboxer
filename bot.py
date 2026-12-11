@@ -1,0 +1,822 @@
+#!/usr/bin/env python3
+"""Arkael Keyboxer — Telegram bot for downloading Strong keyboxes.
+
+Free bot: download Strong keyboxes (RKP / HW) from Keybox Hub,
+check hub status (Strong / Revoked), and answer keybox questions
+with Arkael AI. English for users, Indonesian for the Dev.
+Groups supported (tag or reply to talk to the bot).
+"""
+
+import asyncio
+import io
+import json
+import logging
+import os
+import re
+import secrets
+import time
+import urllib.error
+import urllib.request
+from datetime import datetime, timedelta, timezone
+from pathlib import Path
+
+from telegram import InlineKeyboardButton, InlineKeyboardMarkup, Update
+from telegram.constants import ChatAction
+from telegram.ext import (
+    Application,
+    CallbackQueryHandler,
+    CommandHandler,
+    ContextTypes,
+    MessageHandler,
+    filters,
+)
+
+BASE_DIR = Path(__file__).resolve().parent
+DATA_FILE = BASE_DIR / "data" / "usage.json"
+WIB = timezone(timedelta(hours=7))
+
+UA = (
+    "Mozilla/5.0 (X11; Linux x86_64) AppleWebKit/537.36 "
+    "(KHTML, like Gecko) Chrome/120.0 Safari/537.36"
+)
+
+TELEGRAM_BOT_TOKEN = os.environ.get("TELEGRAM_BOT_TOKEN", "").strip()
+try:
+    ADMIN_ID = int(os.environ.get("ADMIN_ID", "8575335581"))
+except ValueError:
+    ADMIN_ID = 8575335581
+
+# Keybox Hub API — entered manually in .env (KEYBOX_API_URL).
+KEYBOX_API_URL = os.environ.get(
+    "KEYBOX_API_URL", "https://keybox.hzzmonet.io.vn"
+).strip().rstrip("/")
+KEYBOX_API_KEY = os.environ.get("KEYBOX_API_KEY", "").strip()
+
+# Arkael AI for keybox-only answers (OpenAI-compatible, free without a key).
+ARKAEL_AI_URL = os.environ.get(
+    "ARKAEL_AI_URL", "https://arkaelcliper.us.ci/v1/chat/completions"
+).strip()
+ARKAEL_AI_MODEL = os.environ.get("ARKAEL_AI_MODEL", "arkael-ai").strip()
+ARKAEL_API_KEY = os.environ.get("ARKAEL_API_KEY", "").strip()
+AI_MAX_TOKENS = int(os.environ.get("AI_MAX_TOKENS", "300"))
+AI_TIMEOUT = int(os.environ.get("AI_TIMEOUT", "30"))
+
+MAX_LIST = 8
+
+HELP_TEXT_EN = (
+    "Send /keybox to download a Strong keybox, or use the menu below.\n\n"
+    "- /keybox [rkp|hw] — download a keybox (default: RKP Strong)\n"
+    "- /status — check hub status (Strong / Revoked)\n"
+    "- /list — list available keyboxes\n"
+    "- /help — this help\n\n"
+    "Free, no payment. Keyboxes are checked every hour; "
+    "revoked ones are removed automatically."
+)
+
+HELP_TEXT_ID = (
+    "Kirim /keybox untuk download keybox Strong, atau pakai menu di bawah.\n\n"
+    "- /keybox [rkp|hw] — download keybox (default: RKP Strong)\n"
+    "- /status — cek status hub (Strong / Revoked)\n"
+    "- /list — daftar keybox yang tersedia\n"
+    "- /help — bantuan ini\n\n"
+    "Gratis, tanpa bayar. Keybox dicek tiap jam; "
+    "yang revoked dihapus otomatis."
+)
+
+DEV_HELP_EXTRA = (
+    "\n\nPerintah Dev:\n"
+    "/stats — status bot\n"
+    "/users — daftar pengguna (privat & grup)"
+)
+
+logging.basicConfig(
+    format="%(asctime)s | %(levelname)s | %(name)s | %(message)s",
+    level=logging.INFO,
+)
+log = logging.getLogger("arkael-keyboxer")
+
+
+# ---------------------------------------------------------------- data (statistik)
+def _today() -> str:
+    return datetime.now(WIB).strftime("%Y-%m-%d")
+
+
+def _fresh_data() -> dict:
+    return {
+        "date": _today(),
+        "downloads_today": 0,
+        "downloads_all": 0,
+        "profiles": {},
+        "groups": {},
+    }
+
+
+def _load_data() -> dict:
+    try:
+        data = json.loads(DATA_FILE.read_text(encoding="utf-8"))
+        if not isinstance(data, dict):
+            return _fresh_data()
+    except Exception:
+        return _fresh_data()
+    base = _fresh_data()
+    base.update(data)
+    if base.get("date") != _today():
+        base["date"] = _today()
+        base["downloads_today"] = 0
+    return base
+
+
+def _save_data() -> None:
+    DATA_FILE.parent.mkdir(parents=True, exist_ok=True)
+    DATA_FILE.write_text(json.dumps(_DATA), encoding="utf-8")
+
+
+def _refresh_data() -> None:
+    global _DATA
+    if _DATA.get("date") != _today():
+        _DATA = _load_data()
+
+
+_DATA = _load_data()
+
+
+def _is_dev(user_id: int) -> bool:
+    return ADMIN_ID != 0 and user_id == ADMIN_ID
+
+
+def _track_user(user, chat=None) -> None:
+    if user is None:
+        return
+    _refresh_data()
+    key = str(user.id)
+    prof = _DATA["profiles"].get(key) or {}
+    prof["name"] = (getattr(user, "first_name", "") or "")[:64]
+    prof["username"] = (getattr(user, "username", "") or "")[:64]
+    prof["last"] = _today()
+    if chat is not None:
+        if chat.type == "private":
+            prof["private"] = True
+        else:
+            groups = prof.get("groups") or []
+            if chat.id not in groups:
+                groups.append(chat.id)
+            prof["groups"] = groups
+            title = (getattr(chat, "title", "") or "")[:64]
+            if title:
+                _DATA["groups"][str(chat.id)] = {"title": title, "last": _today()}
+    _DATA["profiles"][key] = prof
+    _save_data()
+
+
+def _record_download(user_id: int) -> None:
+    _refresh_data()
+    _DATA["downloads_today"] += 1
+    _DATA["downloads_all"] += 1
+    _save_data()
+
+
+# ---------------------------------------------------------------- Keybox Hub API
+def _api_request(path: str, method: str = "GET") -> tuple[int, bytes]:
+    """GET/POST ke Keybox Hub. Kembalikan (kode HTTP, isi). 0 = gagal jaringan."""
+    url = KEYBOX_API_URL + path
+    headers = {"User-Agent": UA}
+    if KEYBOX_API_KEY:
+        headers["Authorization"] = f"Bearer {KEYBOX_API_KEY}"
+    req = urllib.request.Request(url, headers=headers, method=method)
+    try:
+        with urllib.request.urlopen(req, timeout=30) as resp:
+            return resp.status, resp.read()
+    except urllib.error.HTTPError as e:
+        try:
+            return e.code, e.read()
+        except Exception:
+            return e.code, b""
+    except Exception:
+        log.exception("Keybox API gagal: %s", path)
+        return 0, b""
+
+
+def _api_status() -> dict | None:
+    code, body = _api_request("/api/status")
+    if code != 200:
+        return None
+    try:
+        data = json.loads(body.decode("utf-8"))
+        return data if isinstance(data, dict) else None
+    except Exception:
+        return None
+
+
+def _api_download(profile: str | None = None, kb_id: int | None = None) -> tuple[int, bytes]:
+    if kb_id:
+        path = f"/api/download?id={kb_id}"
+    elif profile:
+        path = f"/api/download?profile={profile}"
+    else:
+        path = "/api/download"
+    return _api_request(path)
+
+
+def _status_emoji(status: str) -> str:
+    s = (status or "").lower()
+    if s == "strong":
+        return "🟢"
+    if s in ("banned", "revoked"):
+        return "🔴"
+    if s == "device":
+        return "🟡"
+    return "⚪"
+
+
+def _fmt_wib(iso: str) -> str:
+    try:
+        dt = datetime.fromisoformat(iso.replace("Z", "+00:00"))
+        return dt.astimezone(WIB).strftime("%d %b %Y %H:%M WIB")
+    except Exception:
+        return iso or "-"
+
+
+def _status_text(status: dict | None, dev: bool) -> str:
+    if status is None:
+        if dev:
+            return (
+                "Keybox Hub — OFFLINE 🔴\n\n"
+                "API tidak bisa dihubungi. Coba lagi nanti."
+            )
+        return (
+            "Keybox Hub — OFFLINE 🔴\n\n"
+            "The API is unreachable. Please try again later."
+        )
+    strong = status.get("strong_count", 0)
+    device = status.get("device_count", 0)
+    revoked = status.get("banned_count", 0)
+    total = status.get("total_keys", 0)
+    updated = _fmt_wib(status.get("last_updated", ""))
+    overall = "🟢" if str(status.get("status", "")).lower() == "strong" else "🔴"
+    if dev:
+        return (
+            f"Keybox Hub — Online {overall}\n\n"
+            f"🟢 Strong: {strong}\n"
+            f"🟡 Device: {device}\n"
+            f"🔴 Revoked: {revoked}\n"
+            f"Total keybox: {total}\n\n"
+            f"Terakhir dicek: {updated}"
+        )
+    return (
+        f"Keybox Hub — Online {overall}\n\n"
+        f"🟢 Strong: {strong}\n"
+        f"🟡 Device: {device}\n"
+        f"🔴 Revoked: {revoked}\n"
+        f"Total keyboxes: {total}\n\n"
+        f"Last checked: {updated}"
+    )
+
+
+def _list_text(status: dict | None, dev: bool) -> tuple[str, list]:
+    """Kembalikan (teks daftar, daftar keybox)."""
+    if status is None:
+        if dev:
+            return "Keybox Hub — OFFLINE 🔴\n\nAPI tidak bisa dihubungi. Coba lagi nanti.", []
+        return "Keybox Hub — OFFLINE 🔴\n\nThe API is unreachable. Please try again later.", []
+    items = status.get("keyboxes") or []
+    if not items:
+        if dev:
+            return "Tidak ada keybox tersedia saat ini. Coba lagi nanti.", []
+        return "No keyboxes available right now. Please try again later.", []
+    lines = ["Available keyboxes:" if not dev else "Keybox tersedia:"]
+    for kb in items[:MAX_LIST]:
+        emoji = _status_emoji(kb.get("status", ""))
+        did = str(kb.get("device_id") or kb.get("name") or "?")
+        short = did[:12] + ("…" if len(did) > 12 else "")
+        profile = str(kb.get("profile") or "?").upper()
+        algos = ", ".join(kb.get("algorithms") or [])
+        when = _fmt_wib(kb.get("uploaded_at", ""))
+        lines.append(
+            f"{emoji} #{kb.get('id')} — {short} ({profile}"
+            + (f", {algos}" if algos else "")
+            + f") — {when}"
+        )
+    if len(items) > MAX_LIST:
+        lines.append(f"...and {len(items) - MAX_LIST} more." if not dev else f"...dan {len(items) - MAX_LIST} lagi.")
+    lines.append("")
+    lines.append(
+        "Tap a button below to download." if not dev else "Tekan tombol di bawah untuk download."
+    )
+    return "\n".join(lines), items[:MAX_LIST]
+
+
+# ---------------------------------------------------------------- Arkael AI (keybox only)
+def _ai_system_prompt(dev: bool) -> str:
+    lang = (
+        "Jawab dalam bahasa Indonesia."
+        if dev
+        else "Answer in English."
+    )
+    return (
+        "You are the assistant of Arkael Keyboxer, a free Telegram bot that "
+        "downloads Strong keyboxes for Play Integrity (TrickyStore / Play Integrity Fix).\n"
+        "Answer ONLY questions about keyboxes, Play Integrity, Strong/Device "
+        "integrity, revoked keyboxes, how to use a keybox (TrickyStore, PIF), "
+        "and this bot's commands.\n\n"
+        "Facts about this bot:\n"
+        "- Download: /keybox or the Download Keybox menu; profiles RKP (Strong, "
+        "recommended) and HW (Hardware OEM). Files are .xml keyboxes.\n"
+        "- Status: /status shows Strong/Device/Revoked counts; revoked keyboxes "
+        "are removed automatically; the hub re-checks every hour.\n"
+        "- This bot is free, no payment, no quota.\n\n"
+        "Rules:\n"
+        "- Never invent a keybox, a download link, or a live status. If you do "
+        "not know the live status, tell the user to run /status.\n"
+        "- If asked about anything outside keyboxes / Play Integrity, politely "
+        "decline and steer back to keyboxes.\n"
+        "- Keep answers short.\n"
+        + lang
+    )
+
+
+def _ai_chat(messages: list[dict]) -> str | None:
+    body = json.dumps({
+        "model": ARKAEL_AI_MODEL,
+        "messages": messages,
+        "max_tokens": AI_MAX_TOKENS,
+        "temperature": 0.7,
+    }).encode("utf-8")
+    # Cloudflare/server menolak User-Agent default Python-urllib (403),
+    # jadi pakai UA browser agar permintaan tidak ditolak.
+    req = urllib.request.Request(
+        ARKAEL_AI_URL,
+        data=body,
+        headers={
+            "Content-Type": "application/json",
+            "User-Agent": UA,
+        },
+        method="POST",
+    )
+    if ARKAEL_API_KEY:
+        req.add_header("Authorization", f"Bearer {ARKAEL_API_KEY}")
+    try:
+        with urllib.request.urlopen(req, timeout=AI_TIMEOUT) as resp:
+            data = json.loads(resp.read().decode("utf-8"))
+        choices = data.get("choices") or []
+        if not choices:
+            return None
+        content = (choices[0].get("message") or {}).get("content")
+        if isinstance(content, list):
+            content = "".join(
+                part.get("text", "") for part in content if isinstance(part, dict)
+            )
+        return content.strip() if isinstance(content, str) and content.strip() else None
+    except Exception:
+        log.exception("Arkael AI gagal")
+        return None
+
+
+def _mentioned(msg, bot) -> tuple[bool, str]:
+    """Kembalikan (pesan ditujukan ke bot?, teks tanpa mention bot).
+    Ditujukan ke bot bila pesannya me-mention bot, atau membalas pesan bot."""
+    username = (getattr(bot, "username", "") or "").lower()
+    bot_id = getattr(bot, "id", None)
+    text = msg.text or ""
+    found = False
+    for e in msg.entities or []:
+        if e.type == "mention":
+            mention = text[e.offset:e.offset + e.length].lower()
+            if username and mention == f"@{username}":
+                found = True
+        elif e.type == "text_mention" and bot_id and getattr(e, "user", None) and e.user.id == bot_id:
+            found = True
+    if not found:
+        replied = getattr(msg, "reply_to_message", None)
+        if (
+            replied is not None
+            and bot_id
+            and getattr(replied, "from_user", None) is not None
+            and replied.from_user.id == bot_id
+        ):
+            found = True
+    if not found:
+        return False, text
+    if username:
+        text = re.sub(r"@" + re.escape(username), "", text, flags=re.IGNORECASE)
+    return True, text.strip()
+
+
+async def _ai_answer(msg, question: str, dev: bool) -> None:
+    await msg.chat.send_action(ChatAction.TYPING)
+    messages = [
+        {"role": "system", "content": _ai_system_prompt(dev)},
+        {"role": "user", "content": question},
+    ]
+    reply = await asyncio.to_thread(_ai_chat, messages)
+    if reply:
+        await msg.reply_text(reply)
+    elif dev:
+        await msg.reply_text(
+            "Maaf, saya sedang tidak bisa menjawab. Coba lagi nanti, "
+            "atau kirim /keybox untuk download."
+        )
+    else:
+        await msg.reply_text(
+            "Sorry, I can't answer right now. Please try again later, "
+            "or send /keybox to download."
+        )
+
+
+# ---------------------------------------------------------------- menu & handlers
+def _menu_keyboard(user_id: int) -> InlineKeyboardMarkup:
+    dev = _is_dev(user_id)
+    if dev:
+        rows = [
+            [InlineKeyboardButton("Unduh Keybox", callback_data="menu:download"),
+             InlineKeyboardButton("Status", callback_data="menu:status")],
+            [InlineKeyboardButton("Daftar Keybox", callback_data="menu:list"),
+             InlineKeyboardButton("Bantuan", callback_data="menu:help")],
+            [InlineKeyboardButton("Status Bot", callback_data="menu:statusbot")],
+        ]
+    else:
+        rows = [
+            [InlineKeyboardButton("Download Keybox", callback_data="menu:download"),
+             InlineKeyboardButton("Status", callback_data="menu:status")],
+            [InlineKeyboardButton("List Keyboxes", callback_data="menu:list"),
+             InlineKeyboardButton("Help", callback_data="menu:help")],
+        ]
+    return InlineKeyboardMarkup(rows)
+
+
+def _start_text(user_id: int) -> str:
+    if _is_dev(user_id):
+        return (
+            "Halo! Saya Arkael Keyboxer — bot download keybox Strong "
+            "untuk Play Integrity.\n\n" + HELP_TEXT_ID
+            + "\n\nKamu login sebagai Dev."
+        )
+    return (
+        "Hello! I'm Arkael Keyboxer — download Strong keyboxes "
+        "for Play Integrity.\n\n" + HELP_TEXT_EN
+    )
+
+
+def _stats_text(dev: bool) -> str:
+    _refresh_data()
+    status = _api_status()
+    if status is not None:
+        hub = (
+            f"Hub: Online 🟢 (Strong {status.get('strong_count', 0)}, "
+            f"Revoked {status.get('banned_count', 0)})"
+        )
+    else:
+        hub = "Hub: OFFLINE 🔴"
+    if dev:
+        return (
+            "Status bot\n\n"
+            f"Tanggal: {_today()} (WIB)\n"
+            f"Download hari ini: {_DATA['downloads_today']}\n"
+            f"Total download: {_DATA['downloads_all']}\n"
+            f"Pengguna tercatat: {len(_DATA.get('profiles', {}))} "
+            f"({len(_DATA.get('groups', {}))} grup)\n"
+            f"{hub}"
+        )
+    return (
+        "Bot status\n\n"
+        f"Date: {_today()} (WIB)\n"
+        f"Downloads today: {_DATA['downloads_today']}\n"
+        f"Total downloads: {_DATA['downloads_all']}\n"
+        f"{hub}"
+    )
+
+
+async def cmd_start(update: Update, context: ContextTypes.DEFAULT_TYPE) -> None:
+    msg = update.message
+    _track_user(msg.from_user, msg.chat)
+    await msg.reply_text(
+        _start_text(msg.from_user.id), reply_markup=_menu_keyboard(msg.from_user.id)
+    )
+
+
+async def cmd_help(update: Update, context: ContextTypes.DEFAULT_TYPE) -> None:
+    msg = update.message
+    _track_user(msg.from_user, msg.chat)
+    if _is_dev(msg.from_user.id):
+        await msg.reply_text(HELP_TEXT_ID + DEV_HELP_EXTRA)
+    else:
+        await msg.reply_text(HELP_TEXT_EN)
+
+
+async def cmd_stats(update: Update, context: ContextTypes.DEFAULT_TYPE) -> None:
+    msg = update.message
+    _track_user(msg.from_user, msg.chat)
+    if not _is_dev(msg.from_user.id):
+        await msg.reply_text("This command is for the Dev only.")
+        return
+    await msg.reply_text(_stats_text(dev=True))
+
+
+async def cmd_users(update: Update, context: ContextTypes.DEFAULT_TYPE) -> None:
+    msg = update.message
+    _track_user(msg.from_user, msg.chat)
+    if not _is_dev(msg.from_user.id):
+        await msg.reply_text("Perintah ini khusus Dev.")
+        return
+    _refresh_data()
+    profiles = _DATA.get("profiles", {})
+    if not profiles:
+        await msg.reply_text(
+            "Belum ada pengguna tercatat. Pengguna tercatat setelah mereka chat atau download."
+        )
+        return
+    lines = [f"Pengguna bot ({len(profiles)}):"]
+    shown = 0
+    for uid, prof in sorted(
+        profiles.items(), key=lambda kv: kv[1].get("last", ""), reverse=True
+    ):
+        if shown >= 25:
+            break
+        name = prof.get("name") or "-"
+        uname = f"@{prof['username']}" if prof.get("username") else ""
+        where = "privat" if prof.get("private") else ""
+        if prof.get("groups"):
+            where += (" + " if where else "") + f"{len(prof['groups'])} grup"
+        lines.append(f"- {name} {uname} (ID {uid}) — {where or '-'}")
+        shown += 1
+    if len(profiles) > shown:
+        lines.append(f"...dan {len(profiles) - shown} pengguna lain.")
+    groups = _DATA.get("groups", {})
+    if groups:
+        lines.append("")
+        lines.append(f"Grup ({len(groups)}):")
+        for gid, g in list(groups.items())[:10]:
+            lines.append(f"- {g.get('title') or '-'} (ID {gid})")
+    await msg.reply_text("\n".join(lines))
+
+
+async def cmd_status(update: Update, context: ContextTypes.DEFAULT_TYPE) -> None:
+    msg = update.message
+    _track_user(msg.from_user, msg.chat)
+    dev = _is_dev(msg.from_user.id)
+    status = await asyncio.to_thread(_api_status)
+    await msg.reply_text(_status_text(status, dev))
+
+
+async def cmd_list(update: Update, context: ContextTypes.DEFAULT_TYPE) -> None:
+    msg = update.message
+    _track_user(msg.from_user, msg.chat)
+    dev = _is_dev(msg.from_user.id)
+    status = await asyncio.to_thread(_api_status)
+    text, items = _list_text(status, dev)
+    kb = None
+    if items:
+        rows = []
+        row = []
+        for kb_item in items:
+            row.append(
+                InlineKeyboardButton(
+                    f"{_status_emoji(kb_item.get('status', ''))} #{kb_item.get('id')}",
+                    callback_data=f"kb:{kb_item.get('id')}",
+                )
+            )
+            if len(row) == 2:
+                rows.append(row)
+                row = []
+        if row:
+            rows.append(row)
+        rows.append([InlineKeyboardButton(
+            "Back" if not dev else "Kembali", callback_data="menu:main"
+        )])
+        kb = InlineKeyboardMarkup(rows)
+    await msg.reply_text(text, reply_markup=kb)
+
+
+async def _send_keybox(target_msg, user_id: int, profile: str | None = None,
+                       kb_id: int | None = None, dev: bool = False) -> None:
+    """Download keybox dari hub lalu kirim sebagai dokumen."""
+    if kb_id is not None:
+        fname = f"keybox_{kb_id}.xml"
+        code, body = await asyncio.to_thread(_api_download, None, kb_id)
+    else:
+        fname = f"keybox_{profile}.xml" if profile else "keybox.xml"
+        code, body = await asyncio.to_thread(_api_download, profile, None)
+    if code == 404:
+        if dev:
+            await target_msg.reply_text(
+                "Keybox untuk profile ini tidak tersedia saat ini. Coba RKP."
+            )
+        else:
+            await target_msg.reply_text(
+                "No keybox available for this profile right now. Try RKP."
+            )
+        return
+    if code == 429:
+        if dev:
+            await target_msg.reply_text(
+                "Hub sedang sibuk (rate limit). Coba lagi sebentar lagi."
+            )
+        else:
+            await target_msg.reply_text(
+                "The hub is busy (rate limit). Please try again in a bit."
+            )
+        return
+    if code != 200 or not body or b"<" not in body[:2000]:
+        if dev:
+            await target_msg.reply_text(
+                "Download gagal (hub tidak bisa dihubungi). Coba lagi nanti."
+            )
+        else:
+            await target_msg.reply_text(
+                "Download failed (hub unreachable). Please try again later."
+            )
+        return
+    caption = None
+    if kb_id is not None:
+        status = await asyncio.to_thread(_api_status)
+        item = None
+        if status:
+            for kb_item in status.get("keyboxes") or []:
+                if str(kb_item.get("id")) == str(kb_id):
+                    item = kb_item
+                    break
+        if item:
+            emoji = _status_emoji(item.get("status", ""))
+            caption = (
+                f"Keybox #{kb_id} {emoji} {str(item.get('status', '')).upper()} "
+                f"({str(item.get('profile', '')).upper()})"
+            )
+    if caption is None:
+        caption = (
+            f"Keybox {profile.upper()} — Keybox Hub" if profile
+            else "Keybox — Keybox Hub"
+        )
+    bio = io.BytesIO(body)
+    await target_msg.reply_document(
+        document=bio, filename=fname, caption=caption
+    )
+    _record_download(user_id)
+
+
+async def cmd_keybox(update: Update, context: ContextTypes.DEFAULT_TYPE) -> None:
+    msg = update.message
+    _track_user(msg.from_user, msg.chat)
+    dev = _is_dev(msg.from_user.id)
+    args = context.args or []
+    arg = (args[0].lower() if args else "")
+    if arg in ("rkp", "hw"):
+        await _send_keybox(msg, msg.from_user.id, profile=arg, dev=dev)
+    elif arg.isdigit():
+        await _send_keybox(msg, msg.from_user.id, kb_id=int(arg), dev=dev)
+    elif arg:
+        if dev:
+            await msg.reply_text("Pakai: /keybox [rkp|hw] atau /keybox <id>")
+        else:
+            await msg.reply_text("Usage: /keybox [rkp|hw] or /keybox <id>")
+    else:
+        await _send_keybox(msg, msg.from_user.id, profile="rkp", dev=dev)
+
+
+async def menu_callback(update: Update, context: ContextTypes.DEFAULT_TYPE) -> None:
+    query = update.callback_query
+    await query.answer()
+    user = query.from_user
+    _track_user(user, query.message.chat if query.message else None)
+    dev = _is_dev(user.id)
+    kind = (query.data or "").split(":", 1)[1] if ":" in (query.data or "") else ""
+    if kind == "download":
+        rows = [
+            [InlineKeyboardButton("RKP (Strong)", callback_data="kbdl:rkp"),
+             InlineKeyboardButton("Hardware (HW)", callback_data="kbdl:hw")],
+            [InlineKeyboardButton(
+                "Back" if not dev else "Kembali", callback_data="menu:main"
+            )],
+        ]
+        text = (
+            "Choose a profile:" if not dev else "Pilih profile:"
+        )
+        await query.edit_message_text(text, reply_markup=InlineKeyboardMarkup(rows))
+    elif kind == "status":
+        status = await asyncio.to_thread(_api_status)
+        await query.edit_message_text(
+            _status_text(status, dev),
+            reply_markup=_menu_keyboard(user.id),
+        )
+    elif kind == "list":
+        status = await asyncio.to_thread(_api_status)
+        text, items = _list_text(status, dev)
+        kb = None
+        if items:
+            rows = []
+            row = []
+            for kb_item in items:
+                row.append(
+                    InlineKeyboardButton(
+                        f"{_status_emoji(kb_item.get('status', ''))} #{kb_item.get('id')}",
+                        callback_data=f"kb:{kb_item.get('id')}",
+                    )
+                )
+                if len(row) == 2:
+                    rows.append(row)
+                    row = []
+            if row:
+                rows.append(row)
+            rows.append([InlineKeyboardButton(
+                "Back" if not dev else "Kembali", callback_data="menu:main"
+            )])
+            kb = InlineKeyboardMarkup(rows)
+        await query.edit_message_text(text, reply_markup=kb)
+    elif kind == "help":
+        await query.edit_message_text(
+            HELP_TEXT_ID + DEV_HELP_EXTRA if dev else HELP_TEXT_EN,
+            reply_markup=_menu_keyboard(user.id),
+        )
+    elif kind == "statusbot":
+        if not dev:
+            await query.edit_message_text(
+                "This is for the Dev only.", reply_markup=_menu_keyboard(user.id)
+            )
+            return
+        await query.edit_message_text(
+            _stats_text(dev=True), reply_markup=_menu_keyboard(user.id)
+        )
+    else:  # menu:main
+        await query.edit_message_text(
+            _start_text(user.id), reply_markup=_menu_keyboard(user.id)
+        )
+
+
+async def kbdl_callback(update: Update, context: ContextTypes.DEFAULT_TYPE) -> None:
+    query = update.callback_query
+    await query.answer()
+    user = query.from_user
+    _track_user(user, query.message.chat if query.message else None)
+    dev = _is_dev(user.id)
+    profile = (query.data or "").split(":", 1)[1] if ":" in (query.data or "") else "rkp"
+    if profile not in ("rkp", "hw"):
+        profile = "rkp"
+    await _send_keybox(query.message, user.id, profile=profile, dev=dev)
+    await query.edit_message_text(
+        _start_text(user.id), reply_markup=_menu_keyboard(user.id)
+    )
+
+
+async def kb_callback(update: Update, context: ContextTypes.DEFAULT_TYPE) -> None:
+    query = update.callback_query
+    await query.answer()
+    user = query.from_user
+    _track_user(user, query.message.chat if query.message else None)
+    dev = _is_dev(user.id)
+    try:
+        kb_id = int((query.data or "").split(":", 1)[1])
+    except (IndexError, ValueError):
+        return
+    await _send_keybox(query.message, user.id, kb_id=kb_id, dev=dev)
+    await query.edit_message_text(
+        _start_text(user.id), reply_markup=_menu_keyboard(user.id)
+    )
+
+
+async def handle_text(update: Update, context: ContextTypes.DEFAULT_TYPE) -> None:
+    msg = update.message
+    if msg is None or not msg.text:
+        return
+    _track_user(msg.from_user, msg.chat)
+    dev = _is_dev(msg.from_user.id)
+    is_group = msg.chat.type in ("group", "supergroup")
+    if is_group:
+        mentioned, clean_text = _mentioned(msg, context.bot)
+        if not mentioned:
+            return
+        if not clean_text:
+            if dev:
+                await msg.reply_text(
+                    "Halo! Saya bot download keybox. Kirim /keybox untuk download, "
+                    "/status untuk cek status. Ketik /help untuk bantuan."
+                )
+            else:
+                await msg.reply_text(
+                    "Hello! I'm a keybox download bot. Send /keybox to download, "
+                    "/status to check status. Type /help for help."
+                )
+            return
+        await _ai_answer(msg, clean_text, dev)
+        return
+    await _ai_answer(msg, msg.text, dev)
+
+
+def main() -> None:
+    if not TELEGRAM_BOT_TOKEN:
+        raise SystemExit("TELEGRAM_BOT_TOKEN belum diisi di .env")
+    app = Application.builder().token(TELEGRAM_BOT_TOKEN).build()
+    app.add_handler(CommandHandler(["start", "bantuan"], cmd_start))
+    app.add_handler(CommandHandler("help", cmd_help))
+    app.add_handler(CommandHandler("status", cmd_status))
+    app.add_handler(CommandHandler("list", cmd_list))
+    app.add_handler(CommandHandler("keybox", cmd_keybox))
+    app.add_handler(CommandHandler("stats", cmd_stats))
+    app.add_handler(CommandHandler("users", cmd_users))
+    app.add_handler(CallbackQueryHandler(menu_callback, pattern=r"^menu:"))
+    app.add_handler(CallbackQueryHandler(kbdl_callback, pattern=r"^kbdl:"))
+    app.add_handler(CallbackQueryHandler(kb_callback, pattern=r"^kb:"))
+    app.add_handler(MessageHandler(filters.TEXT & ~filters.COMMAND, handle_text))
+    log.info("Arkael Keyboxer jalan (API: %s)", KEYBOX_API_URL)
+    app.run_polling()
+
+
+if __name__ == "__main__":
+    main()
