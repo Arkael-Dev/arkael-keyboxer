@@ -198,6 +198,7 @@ telegram.InlineKeyboardMarkup = FakeMarkup
 telegram.Update = FakeUpdate
 telegram.BotCommand = FakeBotCommand
 telegram.BotCommandScopeChat = FakeBotCommandScopeChat
+telegram.Bot = _RichFakeBot
 sys.modules["telegram"] = telegram
 
 telegram_constants = types.ModuleType("telegram.constants")
