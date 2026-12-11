@@ -8,6 +8,8 @@ Groups supported (tag or reply to talk to the bot).
 """
 
 import asyncio
+import contextlib
+import contextvars
 import io
 import json
 import logging
@@ -28,6 +30,7 @@ from telegram import (
     Update,
 )
 from telegram.constants import ChatAction
+from telegram.error import BadRequest
 from telegram.ext import (
     Application,
     CallbackQueryHandler,
@@ -69,6 +72,111 @@ AI_TIMEOUT = int(os.environ.get("AI_TIMEOUT", "30"))
 
 MAX_LIST = 8
 MAX_DOWNLOADS_PER_DAY = int(os.environ.get("MAX_DL_PER_DAY", "3"))
+
+# Pesan bot terhapus otomatis setelah ini (menit) agar chat tidak penuh.
+# 0 = mati. Diatur lewat env AUTO_DELETE_MINUTES.
+AUTO_DELETE_MINUTES = int(os.environ.get("AUTO_DELETE_MINUTES", "5"))
+AUTO_DELETE_SECONDS = max(0, AUTO_DELETE_MINUTES * 60)
+
+# ---------------------------------------------------------------- hapus otomatis pesan bot
+_DELETE_TASKS: dict[tuple[int, int], tuple[object, asyncio.Task]] = {}
+_NO_AUTODELETE = contextvars.ContextVar("no_autodelete", default=False)
+
+
+async def _delete_message_later(bot, chat_id, message_id, delay, token):
+    try:
+        await asyncio.sleep(delay)
+        await bot.delete_message(chat_id=chat_id, message_id=message_id)
+    except asyncio.CancelledError:
+        raise
+    except Exception:
+        pass
+    finally:
+        cur = _DELETE_TASKS.get((chat_id, message_id))
+        if cur is not None and cur[0] is token:
+            _DELETE_TASKS.pop((chat_id, message_id), None)
+
+
+def _schedule_delete(bot, chat_id, message_id, delay=AUTO_DELETE_SECONDS):
+    """Jadwalkan hapus pesan bot (timer diperbarui tiap pesan diedit)."""
+    if delay <= 0 or not chat_id or not message_id:
+        return
+    old = _DELETE_TASKS.pop((chat_id, message_id), None)
+    if old is not None:
+        old[1].cancel()
+    token = object()
+    task = asyncio.create_task(
+        _delete_message_later(bot, chat_id, message_id, delay, token)
+    )
+    _DELETE_TASKS[(chat_id, message_id)] = (token, task)
+
+
+@contextlib.contextmanager
+def _keep_message():
+    """Kirim pesan tanpa hapus otomatis (untuk pesan penting)."""
+    token = _NO_AUTODELETE.set(True)
+    try:
+        yield
+    finally:
+        _NO_AUTODELETE.reset(token)
+
+
+def _wrap_send(bot, orig):
+    async def wrapped(*args, **kwargs):
+        msg = await orig(*args, **kwargs)
+        if not _NO_AUTODELETE.get():
+            chat_id = getattr(msg, "chat_id", None)
+            message_id = getattr(msg, "message_id", None)
+            if chat_id and message_id:
+                _schedule_delete(bot, chat_id, message_id)
+        return msg
+    return wrapped
+
+
+def _wrap_edit(bot, orig):
+    async def wrapped(*args, **kwargs):
+        result = await orig(*args, **kwargs)
+        if not _NO_AUTODELETE.get():
+            if hasattr(result, "message_id"):
+                _schedule_delete(bot, result.chat_id, result.message_id)
+            elif result is True:
+                chat_id = kwargs.get("chat_id")
+                message_id = kwargs.get("message_id")
+                if chat_id and message_id:
+                    _schedule_delete(bot, chat_id, message_id)
+        return result
+    return wrapped
+
+
+def _install_autodelete(app) -> None:
+    """Bungkus method kirim/edit bot agar pesannya terhapus otomatis.
+
+    Semua pesan bot (balasan, file, menu yang diedit) ikut jadwal hapus;
+    tiap edit memperbarui timer 5 menit dari edit terakhir.
+    """
+    bot = app.bot
+    if AUTO_DELETE_SECONDS <= 0:
+        return
+    for name in ("send_message", "send_photo", "send_document", "send_video", "send_audio"):
+        orig = getattr(bot, name, None)
+        if orig is not None:
+            setattr(bot, name, _wrap_send(bot, orig))
+    for name in ("edit_message_text", "edit_message_caption"):
+        orig = getattr(bot, name, None)
+        if orig is not None:
+            setattr(bot, name, _wrap_edit(bot, orig))
+
+
+async def _error_handler(update, context) -> None:
+    """Abaikan error karena pesan sudah terhapus otomatis (bukan bug)."""
+    err = context.error
+    if isinstance(err, BadRequest):
+        text = str(err).lower()
+        if ("not found" in text or "message to edit" in text
+                or "message to delete" in text or "can't be deleted" in text):
+            log.info("pesan sudah terhapus otomatis, abaikan: %s", err)
+            return
+    log.exception("Error di handler: %s", err)
 
 HELP_TEXT_EN = (
     "Send /keybox to download a Strong keybox, or use the menu below.\n\n"
@@ -1076,6 +1184,8 @@ def main() -> None:
     if not TELEGRAM_BOT_TOKEN:
         raise SystemExit("TELEGRAM_BOT_TOKEN belum diisi di .env")
     app = Application.builder().token(TELEGRAM_BOT_TOKEN).post_init(_post_init).build()
+    _install_autodelete(app)
+    app.add_error_handler(_error_handler)
     app.add_handler(CommandHandler(["start", "bantuan"], cmd_start))
     app.add_handler(CommandHandler("help", cmd_help))
     app.add_handler(CommandHandler("status", cmd_status))

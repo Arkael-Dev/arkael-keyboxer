@@ -16,6 +16,7 @@ Free, no payment. English for users, Indonesian for the Dev.
 - **Groups** — add the bot to a group: `/keybox` and `/status` work there; the bot answers when tagged or replied to. Disable privacy mode in @BotFather (`/setprivacy` → Disable) so it sees group messages without a tag.
 - **Dev (Indonesian)** — welcome, menu, and `/stats` in Indonesian; `/users` lists bot users (private & groups).
 - **Command menu** — the bot registers its `/` command list on startup (English by default, Indonesian in the Dev's private chat).
+- **Auto-delete** — every bot message deletes itself after 5 minutes (configurable with `AUTO_DELETE_MINUTES`, `0` = off), so chats don't fill up. Editing a menu restarts its 5-minute timer.
 
 ## Keybox Hub API
 
@@ -62,6 +63,7 @@ cd /opt/keyboxer && git pull && systemctl restart keyboxer && systemctl is-activ
 | `TELEGRAM_BOT_TOKEN` | Bot token from @BotFather | (required) |
 | `ADMIN_ID` | Dev Telegram user ID | `8575335581` |
 | `MAX_DL_PER_DAY` | Download limit per user per day (private + groups) | `3` |
+| `AUTO_DELETE_MINUTES` | Bot messages delete themselves after this many minutes (`0` = off) | `5` |
 | `KEYBOX_API_URL` | Keybox Hub API base URL | `https://keybox.hzzmonet.io.vn` |
 | `KEYBOX_API_KEY` | Keybox Hub API token (optional) | (empty) |
 | `ARKAEL_AI_URL` | Arkael AI endpoint (OpenAI-compatible) | `https://arkaelcliper.us.ci/v1/chat/completions` |
