@@ -570,7 +570,8 @@ def _menu_keyboard(user_id: int) -> InlineKeyboardMarkup:
             [InlineKeyboardButton("Status", callback_data="menu:status"),
              InlineKeyboardButton("Daftar Keybox", callback_data="menu:list")],
             [InlineKeyboardButton("Bantuan", callback_data="menu:help")],
-            [InlineKeyboardButton("Status Bot", callback_data="menu:statusbot")],
+            [InlineKeyboardButton("Status Bot", callback_data="menu:statusbot"),
+             InlineKeyboardButton("Cek Pengguna", callback_data="menu:users")],
         ]
     else:
         rows = [
@@ -651,19 +652,23 @@ async def cmd_stats(update: Update, context: ContextTypes.DEFAULT_TYPE) -> None:
     await msg.reply_text(_stats_text(dev=True))
 
 
-async def cmd_users(update: Update, context: ContextTypes.DEFAULT_TYPE) -> None:
-    msg = update.message
-    _track_user(msg.from_user, msg.chat)
-    if not _is_dev(msg.from_user.id):
-        await msg.reply_text("Perintah ini khusus Dev.")
-        return
+def _fmt_date_short(iso_date: str) -> str:
+    try:
+        return datetime.strptime(iso_date, "%Y-%m-%d").strftime("%d %b %Y")
+    except Exception:
+        return iso_date or "-"
+
+
+def _users_text() -> str:
+    """Daftar pengguna bot (privat + grup) khusus Dev."""
     _refresh_data()
     profiles = _DATA.get("profiles", {})
     if not profiles:
-        await msg.reply_text(
-            "Belum ada pengguna tercatat. Pengguna tercatat setelah mereka chat atau download."
+        return (
+            "Belum ada pengguna tercatat. "
+            "Pengguna tercatat setelah mereka chat atau download."
         )
-        return
+    dl = _DATA.get("dl_users") or {}
     lines = [f"Pengguna bot ({len(profiles)}):"]
     shown = 0
     for uid, prof in sorted(
@@ -676,7 +681,12 @@ async def cmd_users(update: Update, context: ContextTypes.DEFAULT_TYPE) -> None:
         where = "privat" if prof.get("private") else ""
         if prof.get("groups"):
             where += (" + " if where else "") + f"{len(prof['groups'])} grup"
-        lines.append(f"- {name} {uname} (ID {uid}) — {where or '-'}")
+        today = dl.get(uid, 0)
+        last = _fmt_date_short(prof.get("last", ""))
+        lines.append(
+            f"- {name} {uname} (ID {uid}) — {where or '-'} — "
+            f"{today} download hari ini, terakhir {last}"
+        )
         shown += 1
     if len(profiles) > shown:
         lines.append(f"...dan {len(profiles) - shown} pengguna lain.")
@@ -686,7 +696,16 @@ async def cmd_users(update: Update, context: ContextTypes.DEFAULT_TYPE) -> None:
         lines.append(f"Grup ({len(groups)}):")
         for gid, g in list(groups.items())[:10]:
             lines.append(f"- {g.get('title') or '-'} (ID {gid})")
-    await msg.reply_text("\n".join(lines))
+    return "\n".join(lines)
+
+
+async def cmd_users(update: Update, context: ContextTypes.DEFAULT_TYPE) -> None:
+    msg = update.message
+    _track_user(msg.from_user, msg.chat)
+    if not _is_dev(msg.from_user.id):
+        await msg.reply_text("Perintah ini khusus Dev.")
+        return
+    await msg.reply_text(_users_text())
 
 
 async def cmd_status(update: Update, context: ContextTypes.DEFAULT_TYPE) -> None:
@@ -899,6 +918,15 @@ async def menu_callback(update: Update, context: ContextTypes.DEFAULT_TYPE) -> N
             return
         await query.edit_message_text(
             _stats_text(dev=True), reply_markup=_menu_keyboard(user.id)
+        )
+    elif kind == "users":
+        if not dev:
+            await query.edit_message_text(
+                "This is for the Dev only.", reply_markup=_menu_keyboard(user.id)
+            )
+            return
+        await query.edit_message_text(
+            _users_text(), reply_markup=_menu_keyboard(user.id)
         )
     else:  # menu:main
         await query.edit_message_text(
