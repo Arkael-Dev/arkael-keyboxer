@@ -241,6 +241,9 @@ def _fresh_data() -> dict:
         "date": _today(),
         "downloads_today": 0,
         "downloads_all": 0,
+        "pif_today": 0,
+        "pif_all": 0,
+        "pif_models": {},
         "dl_users": {},
         "profiles": {},
         "groups": {},
@@ -259,9 +262,12 @@ def _load_data() -> dict:
     if base.get("date") != _today():
         base["date"] = _today()
         base["downloads_today"] = 0
+        base["pif_today"] = 0
         base["dl_users"] = {}
     if not isinstance(base.get("dl_users"), dict):
         base["dl_users"] = {}
+    if not isinstance(base.get("pif_models"), dict):
+        base["pif_models"] = {}
     return base
 
 
@@ -314,6 +320,18 @@ def _record_download(user_id: int) -> None:
     dl = _DATA.get("dl_users") or {}
     dl[str(user_id)] = dl.get(str(user_id), 0) + 1
     _DATA["dl_users"] = dl
+    _save_data()
+
+
+def _record_pif_download(fields: dict) -> None:
+    """Hitung file pif yang di-download dari bot (hari ini + total + per model)."""
+    _refresh_data()
+    _DATA["pif_today"] = _DATA.get("pif_today", 0) + 1
+    _DATA["pif_all"] = _DATA.get("pif_all", 0) + 1
+    models = _DATA.get("pif_models") or {}
+    key = fields.get("MODEL") or fields.get("DEVICE") or "?"
+    models[key] = models.get(key, 0) + 1
+    _DATA["pif_models"] = models
     _save_data()
 
 
@@ -854,6 +872,7 @@ async def _pif_list_payload(dev: bool):
 
 
 async def _send_pif_files(msg, fields: dict, dev: bool, source: str) -> None:
+    _record_pif_download(fields)
     await msg.reply_text(_pif_summary(fields, dev, source))
     await msg.reply_document(
         document=io.BytesIO(_build_pif_prop(fields).encode()),
@@ -1160,6 +1179,14 @@ def _start_text(user_id: int) -> str:
     )
 
 
+def _pif_models_line() -> str:
+    models = _DATA.get("pif_models") or {}
+    if not models:
+        return ""
+    top = sorted(models.items(), key=lambda kv: -kv[1])[:5]
+    return "Pif terlaris: " + ", ".join(f"{k} ({v})" for k, v in top) + "\n"
+
+
 def _stats_text(dev: bool) -> str:
     _refresh_data()
     status = _api_status()
@@ -1174,8 +1201,11 @@ def _stats_text(dev: bool) -> str:
         return (
             "Status bot\n\n"
             f"Tanggal: {_today()} (WIB)\n"
-            f"Download hari ini: {_DATA['downloads_today']}\n"
-            f"Total download: {_DATA['downloads_all']}\n"
+            f"Download keybox hari ini: {_DATA['downloads_today']}\n"
+            f"Total download keybox: {_DATA['downloads_all']}\n"
+            f"Download pif hari ini: {_DATA.get('pif_today', 0)}\n"
+            f"Total download pif: {_DATA.get('pif_all', 0)}\n"
+            f"{_pif_models_line()}"
             f"Pengguna tercatat: {len(_DATA.get('profiles', {}))} "
             f"({len(_DATA.get('groups', {}))} grup)\n"
             f"{hub}"
@@ -1183,8 +1213,10 @@ def _stats_text(dev: bool) -> str:
     return (
         "Bot status\n\n"
         f"Date: {_today()} (WIB)\n"
-        f"Downloads today: {_DATA['downloads_today']}\n"
-        f"Total downloads: {_DATA['downloads_all']}\n"
+        f"Keybox downloads today: {_DATA['downloads_today']}\n"
+        f"Total keybox downloads: {_DATA['downloads_all']}\n"
+        f"PIF downloads today: {_DATA.get('pif_today', 0)}\n"
+        f"Total PIF downloads: {_DATA.get('pif_all', 0)}\n"
         f"{hub}"
     )
 
