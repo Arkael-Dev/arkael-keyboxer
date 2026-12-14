@@ -628,11 +628,44 @@ def _build_pif_json(f: dict) -> str:
     return json.dumps(data, indent=2) + "\n"
 
 
+PROVEN_FILE = BASE_DIR / "data" / "proven.json"
+_PROVEN_BUILTIN = {("kodiak", "DP11.261109.008.A1"),
+                   ("cubs", "DP11.261109.008.A1"),
+                   ("grizzly", "DP11.261109.008.A1")}
+
+
+def _load_proven() -> set:
+    """(device, build ID) yang sudah terbukti Strong, dari file + bawaan."""
+    proven = set(_PROVEN_BUILTIN)
+    try:
+        data = json.loads(PROVEN_FILE.read_text())
+        for item in data:
+            proven.add((str(item[0]), str(item[1])))
+    except Exception:
+        pass
+    return proven
+
+
+def _mark_proven(fields: dict) -> None:
+    """Simpan device+build ini sebagai terbukti Strong (Dev saja yang memanggil)."""
+    proven = _load_proven()
+    proven.add((fields["DEVICE"], fields["ID"]))
+    PROVEN_FILE.parent.mkdir(parents=True, exist_ok=True)
+    PROVEN_FILE.write_text(json.dumps(sorted(proven)))
+
+
+def _unmark_proven(device: str, build_id: str) -> None:
+    proven = _load_proven()
+    proven.discard((device, build_id))
+    PROVEN_FILE.parent.mkdir(parents=True, exist_ok=True)
+    PROVEN_FILE.write_text(json.dumps(sorted(proven)))
+
+
 def _pif_status(f: dict, dev: bool) -> str:
-    """Status pakai/Strong. Kodiak + cubs + grizzly DP11 terbukti Strong di HP Dev;
-    model lain Beta-nya aktif dari Google tapi Strong-nya belum terbukti
-    (tetap butuh keybox Strong + tes di HP), jadi jangan diklaim Strong."""
-    if f.get("DEVICE") in ("kodiak", "cubs", "grizzly") and f.get("ID") == "DP11.261109.008.A1":
+    """Status pakai/Strong. Yang terbukti di HP Dev jadi hijau; model lain
+    Beta-nya aktif dari Google tapi Strong-nya belum terbukti (tetap butuh
+    keybox Strong + tes di HP), jadi jangan diklaim Strong."""
+    if (f.get("DEVICE"), f.get("ID")) in _load_proven():
         return ("🟢 Bisa dipakai — Terbukti Strong" if dev
                 else "🟢 Usable — Proven Strong")
     return ("🟡 Bisa dipakai — Beta aktif, Strong BELUM terbukti" if dev
@@ -1559,6 +1592,63 @@ async def pifpick_callback(update: Update, context: ContextTypes.DEFAULT_TYPE) -
 
 
 
+
+async def cmd_strong(update: Update, context: ContextTypes.DEFAULT_TYPE) -> None:
+    """Dev: tandai model terbukti Strong, status bot otomatis berubah hijau.
+
+    Cara: /strong <device>  |  reply pesan ringkasan/file pif dengan /strong  |
+    kirim file pif.prop/pif.json dengan caption /strong.
+    /unstrong <device> untuk membatalkan.
+    """
+    msg = update.message
+    _track_user(msg.from_user, msg.chat)
+    dev = _is_dev(msg.from_user.id)
+    if not dev:
+        await msg.reply_text("This is for the Dev only.")
+        return
+    undo = (msg.text or "").lower().startswith("/unstrong")
+    arg = " ".join(context.args or []).strip().lower()
+    fields = None
+    reply = getattr(msg, "reply_to_message", None)
+    if reply is not None:
+        text = getattr(reply, "text", None) or getattr(reply, "caption", None) or ""
+        m = re.search(r"\(([a-z0-9_]+)\)\s*\nFingerprint:", text)
+        b = re.search(r"Build: ([^ /]+)", text)
+        if m and b:
+            model = _MODEL_BY_DEVICE.get(m.group(1))
+            fields = {"DEVICE": m.group(1), "ID": b.group(1),
+                      "MODEL": model[0] if model else m.group(1)}
+        elif _looks_like_pif(text):
+            try:
+                _kind, fields = _decode_pif(text)
+            except ValueError:
+                fields = None
+    if fields is None and arg:
+        try:
+            fields, _track = await asyncio.to_thread(_find_usable_pif, arg)
+        except Exception as e:
+            await msg.reply_text(f"Gagal: {e}")
+            return
+    if fields is None:
+        await msg.reply_text(
+            "Cara tandai Strong (Dev):\n"
+            "- /strong <device>, contoh /strong cubs\n"
+            "- reply pesan ringkasan pif dengan /strong\n"
+            "- kirim file pif.prop/pif.json dengan caption /strong\n"
+            "- /unstrong <device> untuk membatalkan")
+        return
+    if undo:
+        _unmark_proven(fields["DEVICE"], fields["ID"])
+        await msg.reply_text(
+            f"Status {fields['MODEL']} ({fields['DEVICE']}) build {fields['ID']} "
+            "dikembalikan jadi 🟡 BELUM terbukti.")
+    else:
+        _mark_proven(fields)
+        await msg.reply_text(
+            f"🟢 {fields['MODEL']} ({fields['DEVICE']}) build {fields['ID']} "
+            "ditandai Terbukti Strong. Status di /pif otomatis berubah.")
+
+
 MODULE_ZIP_B64 = BASE_DIR / "module" / "Arkael-Integrity-Fix-v1.0.zip.b64"
 MODULE_ZIP_NAME = "Arkael-Integrity-Fix-v1.0.zip"
 
@@ -1639,7 +1729,30 @@ async def handle_document(update: Update, context: ContextTypes.DEFAULT_TYPE) ->
         )
         return
     if is_pif:
-        await _send_pif_decoded(msg, data.decode("utf-8", "replace"), dev)
+        text = data.decode("utf-8", "replace")
+        caption = (msg.caption or "").strip().lower()
+        if caption.startswith("/strong") or caption.startswith("/unstrong"):
+            if not dev:
+                await msg.reply_text("This is for the Dev only.")
+                return
+            try:
+                _kind, fields = _decode_pif(text)
+            except ValueError as e:
+                await msg.reply_text(f"Decode gagal: {e}")
+                return
+            if caption.startswith("/unstrong"):
+                _unmark_proven(fields["DEVICE"], fields["ID"])
+                await msg.reply_text(
+                    f"Status {fields['MODEL']} ({fields['DEVICE']}) build "
+                    f"{fields['ID']} dikembalikan jadi 🟡 BELUM terbukti.")
+            else:
+                _mark_proven(fields)
+                await msg.reply_text(
+                    f"🟢 {fields['MODEL']} ({fields['DEVICE']}) build "
+                    f"{fields['ID']} ditandai Terbukti Strong. "
+                    "Status di /pif otomatis berubah.")
+            return
+        await _send_pif_decoded(msg, text, dev)
         return
     result = await asyncio.to_thread(
         _api_check_keybox, msg.document.file_name or "keybox.xml", data
@@ -1727,6 +1840,7 @@ def main() -> None:
     app.add_handler(CommandHandler("check", cmd_check))
     app.add_handler(CommandHandler("pif", cmd_pif))
     app.add_handler(CommandHandler(["module", "modul"], cmd_module))
+    app.add_handler(CommandHandler(["strong", "unstrong"], cmd_strong))
     app.add_handler(CommandHandler("stats", cmd_stats))
     app.add_handler(CommandHandler("users", cmd_users))
     app.add_handler(CallbackQueryHandler(menu_callback, pattern=r"^menu:"))
