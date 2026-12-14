@@ -12,6 +12,7 @@ Free, no payment. English for users, Indonesian for the Dev.
 - **Check Keybox** — send your `keybox.xml` (menu or `/check`) and the bot checks it against Google's latest revocation data: 🟢 STRONG, 🟡 DEVICE, or 🔴 REVOKED. A valid keybox is added to the hub (same as uploading on the site); a revoked one is rejected.
 - **Status** — hub status: 🟢 Strong, 🟡 Device, 🔴 Revoked, total, last check. Also `/status`.
 - **List** — available keyboxes with status, tap to download. Also `/list`.
+- **Auto PIF** — `/pif` (or menu) auto-finds a usable Pixel model from Google's active Beta builds (newest first, Canary skipped) and sends `pif.prop` + `pif.json`. Send a `pif.prop` / `pif.json` file (or paste its contents) to decode it and get both formats back.
 - **AI answers** — any question about keyboxes / Play Integrity is answered by Arkael AI (keybox topics only). Private chat + group tags/replies.
 - **Groups** — add the bot to a group: `/keybox` and `/status` work there; the bot answers when tagged or replied to. Disable privacy mode in @BotFather (`/setprivacy` → Disable) so it sees group messages without a tag.
 - **Dev (Indonesian)** — welcome, menu, and `/stats` in Indonesian; `/users` lists bot users (private & groups).

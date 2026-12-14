@@ -188,6 +188,8 @@ HELP_TEXT_EN = (
     "- /check — check your keybox.xml (Strong / Revoked)\n"
     "- /status — check hub status (Strong / Revoked)\n"
     "- /list — list available keyboxes\n"
+    "- /pif — auto-find a usable Pixel model, send pif.prop + pif.json\n"
+    "- Send pif.prop / pif.json — decode + convert it\n"
     "- /help — this help\n\n"
     "Free, no payment. Keyboxes are checked every hour; "
     "revoked ones are removed automatically."
@@ -199,6 +201,8 @@ HELP_TEXT_ID = (
     "- /check — cek keybox.xml kamu (Strong / Revoked)\n"
     "- /status — cek status hub (Strong / Revoked)\n"
     "- /list — daftar keybox yang tersedia\n"
+    "- /pif — cari otomatis model Pixel yang bisa dipakai, kirim pif.prop + pif.json\n"
+    "- Kirim pif.prop / pif.json — decode + ubah formatnya\n"
     "- /help — bantuan ini\n\n"
     "Gratis, tanpa bayar. Keybox dicek tiap jam; "
     "yang revoked dihapus otomatis."
@@ -467,6 +471,307 @@ def _check_armed(chat_id: int, user_id: int) -> bool:
     return True
 
 
+
+# ---------------------------------------------------------------- PIF (pif.prop / pif.json)
+# Model Pixel terbaru di atas. Bot mencari otomatis dari atas: model pertama
+# yang punya build Beta aktif (bukan Canary) di Google = model yang bisa dipakai.
+PIXEL_MODELS = [
+    ("Pixel 11 Pro XL", "kodiak", 37),
+    ("Pixel 11 Pro", "grizzly", 37),
+    ("Pixel 11", "cubs", 37),
+    ("Pixel 11 Pro Fold", "yogi", 37),
+    ("Pixel 10 Pro XL", "mustang", 36),
+    ("Pixel 10 Pro", "blazer", 36),
+    ("Pixel 10", "frankel", 36),
+    ("Pixel 10 Pro Fold", "rango", 36),
+    ("Pixel 10a", "stallion", 36),
+    ("Pixel 9 Pro XL", "komodo", 34),
+    ("Pixel 9 Pro", "caiman", 34),
+    ("Pixel 9", "tokay", 34),
+    ("Pixel 9 Pro Fold", "comet", 34),
+    ("Pixel 9a", "tegu", 35),
+    ("Pixel 8 Pro", "husky", 34),
+    ("Pixel 8", "shiba", 34),
+    ("Pixel 8a", "akita", 34),
+    ("Pixel 7 Pro", "cheetah", 33),
+    ("Pixel 7", "panther", 33),
+    ("Pixel 7a", "lynx", 33),
+    ("Pixel Fold", "felix", 33),
+    ("Pixel Tablet", "tangorpro", 33),
+    ("Pixel 6 Pro", "raven", 31),
+    ("Pixel 6", "oriole", 31),
+    ("Pixel 6a", "bluejay", 32),
+]
+_MODEL_BY_DEVICE = {d: (n, d, sdk) for n, d, sdk in PIXEL_MODELS}
+PIF_BUILD_FIELDS = [
+    "MANUFACTURER", "MODEL", "FINGERPRINT", "BRAND", "PRODUCT", "DEVICE",
+    "RELEASE", "ID", "INCREMENTAL", "TYPE", "TAGS", "SECURITY_PATCH",
+    "DEVICE_INITIAL_SDK_INT",
+]
+# Advanced Settings persis contoh format yang terbukti dipakai user.
+PIF_ADVANCED = [
+    ("spoofSignature", "0"), ("spoofBuild", "1"), ("spoofProps", "1"),
+    ("spoofProvider", "0"), ("spoofVendingSdk", "0"),
+    ("spoofVendingFinger", "0"), ("verboseLogs", "3"),
+]
+_FINGERPRINT_RE = re.compile(
+    r"^(?P<brand>[^/]+)/(?P<product>[^/]+)/(?P<device>[^:]+):"
+    r"(?P<release>[^/]+)/(?P<id>[^/]+)/(?P<incremental>[^:]+):"
+    r"(?P<type>[^/]+)/(?P<tags>.+)$"
+)
+
+
+def _pif_patch_of(build_id: str) -> str:
+    """DP11.261109.008.A1 -> 2026-11-05 (patch Pixel selalu tanggal 05)."""
+    m = re.search(r"\.(\d{2})(\d{2})\d{2}\.", build_id or "")
+    return f"20{m.group(1)}-{m.group(2)}-05" if m else ""
+
+
+def _pif_normalize(fields: dict) -> dict:
+    """Lengkapi + validasi field PIF dari fingerprint/model. ValueError bila rusak."""
+    f = {str(k).strip(): str(v).strip() for k, v in fields.items()
+         if v is not None and str(v).strip() != ""}
+    # true/false lama -> 1/0
+    for k, _ in PIF_ADVANCED:
+        if k in f:
+            f[k] = {"true": "1", "false": "0"}.get(f[k].lower(), f[k])
+    fp = f.get("FINGERPRINT") or f.get("ro.build.fingerprint", "")
+    m = _FINGERPRINT_RE.match(fp)
+    if not m:
+        raise ValueError("FINGERPRINT tidak ketemu / formatnya rusak")
+    f["FINGERPRINT"] = fp
+    f.setdefault("BRAND", m.group("brand"))
+    f.setdefault("PRODUCT", m.group("product"))
+    f.setdefault("DEVICE", m.group("device"))
+    f.setdefault("RELEASE", m.group("release"))
+    f.setdefault("ID", m.group("id"))
+    f.setdefault("INCREMENTAL", m.group("incremental"))
+    f.setdefault("TYPE", m.group("type"))
+    f.setdefault("TAGS", m.group("tags"))
+    model = _MODEL_BY_DEVICE.get(f["DEVICE"])
+    if model:
+        f.setdefault("MODEL", model[0])
+        f.setdefault("DEVICE_INITIAL_SDK_INT", str(model[2]))
+    f.setdefault("MANUFACTURER", "Google")
+    if not f.get("SECURITY_PATCH"):
+        f["SECURITY_PATCH"] = _pif_patch_of(f["ID"])
+    for k, v in PIF_ADVANCED:
+        f.setdefault(k, v)
+    missing = [k for k in PIF_BUILD_FIELDS if not f.get(k)]
+    if missing:
+        raise ValueError("field kurang: " + ", ".join(missing))
+    if not re.fullmatch(r"\d{4}-\d{2}-\d{2}", f["SECURITY_PATCH"]):
+        raise ValueError("SECURITY_PATCH rusak: " + f["SECURITY_PATCH"])
+    return f
+
+
+def _decode_pif(text: str) -> tuple[str, dict]:
+    """Decode isi pif.prop atau pif.json. Kembalikan (jenis, field lengkap)."""
+    t = (text or "").strip().lstrip("\ufeff")
+    if not t:
+        raise ValueError("file kosong")
+    if t.startswith("{"):
+        try:
+            data = json.loads(t)
+        except Exception:
+            raise ValueError("pif.json tidak valid (JSON rusak)")
+        if not isinstance(data, dict):
+            raise ValueError("pif.json tidak valid (bukan object)")
+        fields = {}
+        for k, v in data.items():
+            if isinstance(v, bool):
+                v = "1" if v else "0"
+            fields[str(k)] = v
+        return "pif.json", _pif_normalize(fields)
+    fields = {}
+    for line in t.splitlines():
+        line = line.strip()
+        if not line or line.startswith("#") or "=" not in line:
+            continue
+        k, v = line.split("=", 1)
+        fields[k.strip()] = v.strip()
+    if not fields:
+        raise ValueError("bukan pif.prop / pif.json")
+    return "pif.prop", _pif_normalize(fields)
+
+
+def _build_pif_prop(f: dict) -> str:
+    """pif.prop format persis contoh user (Build Fields + System Properties + Advanced)."""
+    lines = ["# Build Fields"]
+    lines += [f"{k}={f[k]}" for k in PIF_BUILD_FIELDS]
+    lines += [
+        "", "# System Properties",
+        f"ro.build.fingerprint={f['FINGERPRINT']}",
+        f"ro.build.id={f['ID']}",
+        f"ro.product.device={f['DEVICE']}",
+        f"ro.product.name={f['PRODUCT']}",
+        f"ro.build.version.security_patch={f['SECURITY_PATCH']}",
+        "ro.board.first_api_level=32",
+        f"ro.product.first_api_level={f['DEVICE_INITIAL_SDK_INT']}",
+        "", "# Advanced Settings",
+    ]
+    lines += [f"{k}={f[k]}" for k, _ in PIF_ADVANCED]
+    return "\n".join(lines) + "\n"
+
+
+def _build_pif_json(f: dict) -> str:
+    data = {k: f[k] for k in PIF_BUILD_FIELDS}
+    data.update({k: f[k] for k, _ in PIF_ADVANCED})
+    return json.dumps(data, indent=2) + "\n"
+
+
+def _pif_summary(f: dict, dev: bool, source: str) -> str:
+    if dev:
+        return (
+            f"{source}\n\n"
+            f"Model: {f['MODEL']} ({f['DEVICE']})\n"
+            f"Fingerprint: {f['FINGERPRINT']}\n"
+            f"Build: {f['ID']} / {f['INCREMENTAL']}\n"
+            f"Android: {f['RELEASE']} | Patch: {f['SECURITY_PATCH']} | "
+            f"SDK awal: {f['DEVICE_INITIAL_SDK_INT']}"
+        )
+    return (
+        f"{source}\n\n"
+        f"Model: {f['MODEL']} ({f['DEVICE']})\n"
+        f"Fingerprint: {f['FINGERPRINT']}\n"
+        f"Build: {f['ID']} / {f['INCREMENTAL']}\n"
+        f"Android: {f['RELEASE']} | Patch: {f['SECURITY_PATCH']} | "
+        f"Initial SDK: {f['DEVICE_INITIAL_SDK_INT']}"
+    )
+
+
+def _http_get_text(url: str, referer: str | None = None) -> str:
+    headers = {"User-Agent": UA}
+    if referer:
+        headers["Referer"] = referer
+    req = urllib.request.Request(url, headers=headers)
+    with urllib.request.urlopen(req, timeout=30) as resp:
+        return resp.read().decode("utf-8", "replace")
+
+
+_BUILD_RE = re.compile(
+    r'"buildId":\s*"(\d+)",\s*"releaseCandidateName":\s*"([^"]+)"'
+    r'.*?"previewMetadata":\s*\{\s*"id":\s*"[^"]*",'
+    r'\s*"releaseTrackName":\s*"([^"]*)",'
+    r'\s*"releaseTrackVersionName":\s*"([^"]*)",'
+    r'\s*"active":\s*(true|false),\s*"canary":\s*(true|false)',
+    re.DOTALL,
+)
+
+
+def _pick_latest_beta(builds_json: str) -> dict | None:
+    """Build Beta aktif bukan Canary dengan buildId terbesar."""
+    best, best_id = None, -1
+    for m in _BUILD_RE.finditer(builds_json or ""):
+        if m.group(5) != "true" or m.group(6) == "true":
+            continue
+        bid = int(m.group(1))
+        if bid <= best_id:
+            continue
+        rel = re.search(r"Android\s+(\d+)", m.group(3))
+        patch = _pif_patch_of(m.group(2))
+        if not rel or not patch:
+            continue
+        best_id = bid
+        best = {"ID": m.group(2), "INCREMENTAL": m.group(1),
+                "RELEASE": rel.group(1), "SECURITY_PATCH": patch,
+                "TRACK": (m.group(3) + " " + m.group(4)).strip()}
+    return best
+
+
+def _find_usable_pif(preferred: str = "") -> tuple[dict, str]:
+    """Cari otomatis model Pixel yang bisa dipakai dari Google.
+
+    Tanpa pilihan: coba model terbaru ke bawah, yang pertama punya build
+    Beta aktif dipakai. Dengan pilihan (device/nama): hanya model itu.
+    Kembalikan (field PIF lengkap, nama track). RuntimeError bila gagal.
+    """
+    pref = (preferred or "").strip().lower()
+    models = PIXEL_MODELS
+    if pref:
+        models = [m for m in PIXEL_MODELS
+                  if pref == m[1] or pref in m[0].lower()]
+        if not models:
+            raise RuntimeError("model tidak dikenal: " + preferred)
+    flash = _http_get_text("https://flash.android.com")
+    km = re.search(r"<body data-client-config=[^;]*;([^&]+)&", flash)
+    if not km:
+        raise RuntimeError("kunci Flash Tool tidak ketemu di flash.android.com")
+    key = km.group(1)
+    errors = []
+    for name, device, sdk in models:
+        try:
+            body = _http_get_text(
+                "https://content-flashstation-pa.googleapis.com/v1/builds"
+                f"?product={device}_beta&key={key}",
+                referer="https://flash.android.com")
+            build = _pick_latest_beta(body)
+        except Exception as e:
+            errors.append(f"{device}: {e}")
+            continue
+        if not build:
+            errors.append(f"{device}: tidak ada Beta aktif")
+            continue
+        product = device + "_beta"
+        fields = _pif_normalize({
+            "MANUFACTURER": "Google", "MODEL": name, "BRAND": "google",
+            "PRODUCT": product, "DEVICE": device,
+            "FINGERPRINT": (
+                f"google/{product}/{device}:{build['RELEASE']}/"
+                f"{build['ID']}/{build['INCREMENTAL']}:user/release-keys"),
+            "RELEASE": build["RELEASE"], "ID": build["ID"],
+            "INCREMENTAL": build["INCREMENTAL"], "TYPE": "user",
+            "TAGS": "release-keys", "SECURITY_PATCH": build["SECURITY_PATCH"],
+            "DEVICE_INITIAL_SDK_INT": str(sdk),
+        })
+        return fields, build["TRACK"]
+    raise RuntimeError("tidak ada model yang bisa dipakai (" + "; ".join(errors[:4]) + ")")
+
+
+async def _send_pif_files(msg, fields: dict, dev: bool, source: str) -> None:
+    await msg.reply_text(_pif_summary(fields, dev, source))
+    await msg.reply_document(
+        document=io.BytesIO(_build_pif_prop(fields).encode()),
+        filename="pif.prop", caption="pif.prop")
+    await msg.reply_document(
+        document=io.BytesIO(_build_pif_json(fields).encode()),
+        filename="pif.json", caption="pif.json")
+
+
+async def _send_pif_auto(msg, dev: bool, preferred: str = "") -> None:
+    await msg.chat.send_action(ChatAction.TYPING)
+    try:
+        fields, track = await asyncio.to_thread(_find_usable_pif, preferred)
+    except Exception as e:
+        log.exception("Cari PIF otomatis gagal")
+        await msg.reply_text(
+            f"Gagal cari model yang bisa dipakai: {e}" if dev
+            else f"Failed to find a usable model: {e}")
+        return
+    source = (f"Model yang bisa dipakai: {fields['MODEL']} — {track} (dari Google)"
+              if dev else
+              f"Usable model: {fields['MODEL']} — {track} (from Google)")
+    await _send_pif_files(msg, fields, dev, source)
+
+
+async def _send_pif_decoded(msg, text: str, dev: bool) -> bool:
+    """Decode teks pif.prop/pif.json lalu kirim ringkasan + kedua format."""
+    try:
+        kind, fields = _decode_pif(text)
+    except ValueError as e:
+        await msg.reply_text(
+            f"Decode gagal: {e}" if dev else f"Decode failed: {e}")
+        return False
+    source = f"Decode {kind} berhasil" if dev else f"Decoded {kind}"
+    await _send_pif_files(msg, fields, dev, source)
+    return True
+
+
+def _looks_like_pif(text: str) -> bool:
+    t = text or ""
+    return "FINGERPRINT=" in t or '"FINGERPRINT"' in t
+
+
 def _status_emoji(status: str) -> str:
     s = (status or "").lower()
     if s == "strong":
@@ -681,7 +986,8 @@ def _menu_keyboard(user_id: int) -> InlineKeyboardMarkup:
              InlineKeyboardButton("Cek Keybox", callback_data="menu:check")],
             [InlineKeyboardButton("Status", callback_data="menu:status"),
              InlineKeyboardButton("Daftar Keybox", callback_data="menu:list")],
-            [InlineKeyboardButton("Bantuan", callback_data="menu:help")],
+            [InlineKeyboardButton("PIF Otomatis", callback_data="menu:pif"),
+             InlineKeyboardButton("Bantuan", callback_data="menu:help")],
             [InlineKeyboardButton("Status Bot", callback_data="menu:statusbot"),
              InlineKeyboardButton("Cek Pengguna", callback_data="menu:users")],
         ]
@@ -691,7 +997,8 @@ def _menu_keyboard(user_id: int) -> InlineKeyboardMarkup:
              InlineKeyboardButton("Check Keybox", callback_data="menu:check")],
             [InlineKeyboardButton("Status", callback_data="menu:status"),
              InlineKeyboardButton("List Keyboxes", callback_data="menu:list")],
-            [InlineKeyboardButton("Help", callback_data="menu:help")],
+            [InlineKeyboardButton("Auto PIF", callback_data="menu:pif"),
+             InlineKeyboardButton("Help", callback_data="menu:help")],
         ]
     return InlineKeyboardMarkup(rows)
 
@@ -1017,6 +1324,11 @@ async def menu_callback(update: Update, context: ContextTypes.DEFAULT_TYPE) -> N
             )])
             kb = InlineKeyboardMarkup(rows)
         await query.edit_message_text(text, reply_markup=kb)
+    elif kind == "pif":
+        await _send_pif_auto(query.message, dev)
+        await query.edit_message_text(
+            _start_text(user.id), reply_markup=_menu_keyboard(user.id)
+        )
     elif kind == "help":
         await query.edit_message_text(
             HELP_TEXT_ID + DEV_HELP_EXTRA if dev else HELP_TEXT_EN,
@@ -1077,6 +1389,16 @@ async def kb_callback(update: Update, context: ContextTypes.DEFAULT_TYPE) -> Non
     )
 
 
+
+async def cmd_pif(update: Update, context: ContextTypes.DEFAULT_TYPE) -> None:
+    """ /pif [device] — cari otomatis model yang bisa dipakai, kirim prop+json. """
+    msg = update.message
+    _track_user(msg.from_user, msg.chat)
+    dev = _is_dev(msg.from_user.id)
+    preferred = " ".join(context.args or [])
+    await _send_pif_auto(msg, dev, preferred)
+
+
 async def cmd_check(update: Update, context: ContextTypes.DEFAULT_TYPE) -> None:
     msg = update.message
     _track_user(msg.from_user, msg.chat)
@@ -1100,12 +1422,17 @@ async def handle_document(update: Update, context: ContextTypes.DEFAULT_TYPE) ->
     dev = _is_dev(msg.from_user.id)
     is_group = msg.chat.type in ("group", "supergroup")
     name = (msg.document.file_name or "").lower()
-    if not (name.endswith(".xml") or name.endswith(".zip")):
+    is_pif = name.endswith((".prop", ".json")) or "pif" in name
+    if not (name.endswith(".xml") or name.endswith(".zip") or is_pif):
         return
     # Di grup hanya bila user sudah menekan menu Cek Keybox;
     # di privat, file .xml/.zip langsung dicek.
-    if is_group and not _check_armed(msg.chat.id, msg.from_user.id):
+    if is_group and not is_pif and not _check_armed(msg.chat.id, msg.from_user.id):
         return
+    if is_group and is_pif:
+        mentioned, _ = _mentioned(msg, context.bot) if msg.caption else (False, "")
+        if not mentioned and not _check_armed(msg.chat.id, msg.from_user.id):
+            return
     if msg.document.file_size and msg.document.file_size > 1_000_000:
         await msg.reply_text(
             "File terlalu besar (maks 1 MB)." if dev else "File too large (max 1 MB)."
@@ -1121,6 +1448,9 @@ async def handle_document(update: Update, context: ContextTypes.DEFAULT_TYPE) ->
         await msg.reply_text(
             "Gagal mengunduh file. Coba lagi." if dev else "Failed to download the file. Try again."
         )
+        return
+    if is_pif:
+        await _send_pif_decoded(msg, data.decode("utf-8", "replace"), dev)
         return
     result = await asyncio.to_thread(
         _api_check_keybox, msg.document.file_name or "keybox.xml", data
@@ -1151,7 +1481,13 @@ async def handle_text(update: Update, context: ContextTypes.DEFAULT_TYPE) -> Non
                     "/status to check status. Type /help for help."
                 )
             return
+        if _looks_like_pif(clean_text):
+            await _send_pif_decoded(msg, clean_text, dev)
+            return
         await _ai_answer(msg, clean_text, dev)
+        return
+    if _looks_like_pif(msg.text):
+        await _send_pif_decoded(msg, msg.text, dev)
         return
     await _ai_answer(msg, msg.text, dev)
 
@@ -1161,6 +1497,7 @@ COMMANDS_EN = [
     BotCommand("check", "Check your keybox.xml (Strong / Revoked)"),
     BotCommand("status", "Check hub status"),
     BotCommand("list", "List available keyboxes"),
+    BotCommand("pif", "Auto-find usable Pixel model, pif.prop + pif.json"),
     BotCommand("help", "Show help"),
 ]
 
@@ -1169,6 +1506,7 @@ COMMANDS_ID = [
     BotCommand("check", "Cek keybox.xml kamu (Strong / Revoked)"),
     BotCommand("status", "Cek status hub"),
     BotCommand("list", "Daftar keybox yang tersedia"),
+    BotCommand("pif", "Cari otomatis model Pixel, pif.prop + pif.json"),
     BotCommand("help", "Tampilkan bantuan"),
     BotCommand("stats", "Status bot (Dev)"),
     BotCommand("users", "Daftar pengguna (Dev)"),
@@ -1196,6 +1534,7 @@ def main() -> None:
     app.add_handler(CommandHandler("list", cmd_list))
     app.add_handler(CommandHandler("keybox", cmd_keybox))
     app.add_handler(CommandHandler("check", cmd_check))
+    app.add_handler(CommandHandler("pif", cmd_pif))
     app.add_handler(CommandHandler("stats", cmd_stats))
     app.add_handler(CommandHandler("users", cmd_users))
     app.add_handler(CallbackQueryHandler(menu_callback, pattern=r"^menu:"))
