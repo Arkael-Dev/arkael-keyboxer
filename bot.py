@@ -629,10 +629,10 @@ def _build_pif_json(f: dict) -> str:
 
 
 def _pif_status(f: dict, dev: bool) -> str:
-    """Status pakai/Strong. Hanya kodiak DP11 yang terbukti Strong di HP Dev;
+    """Status pakai/Strong. Kodiak + cubs DP11 terbukti Strong di HP Dev;
     model lain Beta-nya aktif dari Google tapi Strong-nya belum terbukti
     (tetap butuh keybox Strong + tes di HP), jadi jangan diklaim Strong."""
-    if f.get("DEVICE") == "kodiak" and f.get("ID") == "DP11.261109.008.A1":
+    if f.get("DEVICE") in ("kodiak", "cubs") and f.get("ID") == "DP11.261109.008.A1":
         return ("🟢 Bisa dipakai — Terbukti Strong" if dev
                 else "🟢 Usable — Proven Strong")
     return ("🟡 Bisa dipakai — Beta aktif, Strong BELUM terbukti" if dev
@@ -982,7 +982,7 @@ def _ai_system_prompt(dev: bool, question: str = "") -> str:
         "- To change the fingerprint, run /pif in this bot, pick a model, "
         "put the pif.prop at /data/adb/pif.prop (edit/replace with MT "
         "Manager), then reboot.\n"
-        "- Only Pixel 11 Pro XL (kodiak) is proven Strong so far; other "
+        "- Pixel 11 Pro XL (kodiak) and Pixel 11 (cubs) are proven Strong; other "
         "models are usable Beta fingerprints but Strong is not proven yet. "
         "Never claim every model gives Strong.\n\n"
         "Rules:\n"
