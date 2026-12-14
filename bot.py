@@ -192,6 +192,8 @@ HELP_TEXT_EN = (
     "- /pif — auto-find a usable Pixel model, send pif.prop + pif.json\n"
     "- Send pif.prop / pif.json — decode + convert it\n"
     "- /help — this help\n\n"
+    "Recommended: use the Arkael Integrity Fix module, run its Action, "
+    "then reboot. Change fingerprint anytime with /pif here.\n"
     "Free, no payment. Keyboxes are checked every hour; "
     "revoked ones are removed automatically."
 )
@@ -205,6 +207,8 @@ HELP_TEXT_ID = (
     "- /pif — cari otomatis model Pixel yang bisa dipakai, kirim pif.prop + pif.json\n"
     "- Kirim pif.prop / pif.json — decode + ubah formatnya\n"
     "- /help — bantuan ini\n\n"
+    "Saran: pakai modul Arkael Integrity Fix, jalankan Aksi-nya, "
+    "lalu reboot. Ganti fingerprint kapan saja pakai /pif di bot ini.\n"
     "Gratis, tanpa bayar. Keybox dicek tiap jam; "
     "yang revoked dihapus otomatis."
 )
@@ -944,30 +948,44 @@ def _list_text(status: dict | None, dev: bool) -> tuple[str, list]:
 
 
 # ---------------------------------------------------------------- Arkael AI (keybox only)
-def _ai_system_prompt(dev: bool) -> str:
-    lang = (
-        "Jawab dalam bahasa Indonesia."
-        if dev
-        else "Answer in English."
-    )
+def _ai_system_prompt(dev: bool, question: str = "") -> str:
+    q = (question or "").lower()
+    indo = dev or any(w in q for w in (
+        "cara", "gimana", "kenapa", "tidak", "gak", "nggak", "bisa", "pakai",
+        "cari", "tolong", "bang", "kak", "strong", "pif"))
+    lang = "Jawab dalam bahasa Indonesia santai." if indo else "Answer in English."
     return (
-        "You are the assistant of Arkael Keyboxer, a free Telegram bot that "
-        "downloads Strong keyboxes for Play Integrity (TrickyStore / Play Integrity Fix).\n"
+        "You are the assistant of Arkael Keyboxer / Arkael Integrity Root, "
+        "a free Telegram bot for Play Integrity.\n"
         "Answer ONLY questions about keyboxes, Play Integrity, Strong/Device "
-        "integrity, revoked keyboxes, how to use a keybox (TrickyStore, PIF), "
+        "integrity, PIF (pif.prop / pif.json), the Arkael Integrity Fix module, "
         "and this bot's commands.\n\n"
         "Facts about this bot:\n"
-        "- Download: /keybox or the Download Keybox menu; profiles RKP (Strong, "
-        "recommended) and HW (Hardware OEM). Files are .xml keyboxes.\n"
-        "- Status: /status shows Strong/Device/Revoked counts; revoked keyboxes "
-        "are removed automatically; the hub re-checks every hour.\n"
-        "- This bot is free, no payment, no quota.\n\n"
+        "- /pif: auto-find usable Pixel models from Google (many models, "
+        "newest first), pick one from the buttons, bot sends pif.prop + "
+        "pif.json with a status line (proven Strong or not proven yet).\n"
+        "- Send a pif.prop / pif.json file or paste its contents: bot decodes "
+        "it and returns both formats.\n"
+        "- /keybox: download a keybox (RKP/HW). It may not work right now; "
+        "do not promise it works.\n"
+        "- /status: hub status. /check: check a keybox.xml.\n\n"
+        "Recommended setup (suggest this when users ask how to get Strong, "
+        "custom pif, or say it is not Strong):\n"
+        "- Use the Arkael Integrity Fix module by Arkael. Flash the module, "
+        "open its Action in KernelSU/Magisk: it installs the embedded Pixel "
+        "fingerprint + keybox, then reboot and check Play Integrity.\n"
+        "- To change the fingerprint, run /pif in this bot, pick a model, "
+        "put the pif.prop at /data/adb/pif.prop (edit/replace with MT "
+        "Manager), then reboot.\n"
+        "- Only Pixel 11 Pro XL (kodiak) is proven Strong so far; other "
+        "models are usable Beta fingerprints but Strong is not proven yet. "
+        "Never claim every model gives Strong.\n\n"
         "Rules:\n"
         "- Never invent a keybox, a download link, or a live status. If you do "
         "not know the live status, tell the user to run /status.\n"
-        "- If asked about anything outside keyboxes / Play Integrity, politely "
-        "decline and steer back to keyboxes.\n"
-        "- Keep answers short.\n"
+        "- If asked about anything outside keyboxes / Play Integrity / PIF / "
+        "the Arkael Integrity Fix module, politely decline and steer back.\n"
+        "- Keep answers short, no markdown bold.\n"
         + lang
     )
 
@@ -1042,7 +1060,7 @@ def _mentioned(msg, bot) -> tuple[bool, str]:
 async def _ai_answer(msg, question: str, dev: bool) -> None:
     await msg.chat.send_action(ChatAction.TYPING)
     messages = [
-        {"role": "system", "content": _ai_system_prompt(dev)},
+        {"role": "system", "content": _ai_system_prompt(dev, question)},
         {"role": "user", "content": question},
     ]
     reply = await asyncio.to_thread(_ai_chat, messages)
