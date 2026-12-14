@@ -8,6 +8,7 @@ Groups supported (tag or reply to talk to the bot).
 """
 
 import asyncio
+import base64
 from concurrent.futures import ThreadPoolExecutor
 import contextlib
 import contextvars
@@ -190,6 +191,7 @@ HELP_TEXT_EN = (
     "- /status — check hub status (Strong / Revoked)\n"
     "- /list — list available keyboxes\n"
     "- /pif — auto-find a usable Pixel model, send pif.prop + pif.json\n"
+    "- /module — download the suggested Arkael Integrity Fix module\n"
     "- Send pif.prop / pif.json — decode + convert it\n"
     "- /help — this help\n\n"
     "Recommended: use the Arkael Integrity Fix module, run its Action, "
@@ -205,6 +207,7 @@ HELP_TEXT_ID = (
     "- /status — cek status hub (Strong / Revoked)\n"
     "- /list — daftar keybox yang tersedia\n"
     "- /pif — cari otomatis model Pixel yang bisa dipakai, kirim pif.prop + pif.json\n"
+    "- /module — download modul saran Arkael Integrity Fix\n"
     "- Kirim pif.prop / pif.json — decode + ubah formatnya\n"
     "- /help — bantuan ini\n\n"
     "Saran: pakai modul Arkael Integrity Fix, jalankan Aksi-nya, "
@@ -968,7 +971,9 @@ def _ai_system_prompt(dev: bool, question: str = "") -> str:
         "it and returns both formats.\n"
         "- /keybox: download a keybox (RKP/HW). It may not work right now; "
         "do not promise it works.\n"
-        "- /status: hub status. /check: check a keybox.xml.\n\n"
+        "- /status: hub status. /check: check a keybox.xml.\n"
+        "- /module: download the suggested Arkael Integrity Fix module. "
+        "It is only a suggestion; users are free to use another module.\n\n"
         "Recommended setup (suggest this when users ask how to get Strong, "
         "custom pif, or say it is not Strong):\n"
         "- Use the Arkael Integrity Fix module by Arkael. Flash the module, "
@@ -1088,7 +1093,8 @@ def _menu_keyboard(user_id: int) -> InlineKeyboardMarkup:
             [InlineKeyboardButton("Status", callback_data="menu:status"),
              InlineKeyboardButton("Daftar Keybox", callback_data="menu:list")],
             [InlineKeyboardButton("PIF Otomatis", callback_data="menu:pif"),
-             InlineKeyboardButton("Bantuan", callback_data="menu:help")],
+             InlineKeyboardButton("Modul Saran", callback_data="menu:module")],
+            [InlineKeyboardButton("Bantuan", callback_data="menu:help")],
             [InlineKeyboardButton("Status Bot", callback_data="menu:statusbot"),
              InlineKeyboardButton("Cek Pengguna", callback_data="menu:users")],
         ]
@@ -1099,7 +1105,8 @@ def _menu_keyboard(user_id: int) -> InlineKeyboardMarkup:
             [InlineKeyboardButton("Status", callback_data="menu:status"),
              InlineKeyboardButton("List Keyboxes", callback_data="menu:list")],
             [InlineKeyboardButton("Auto PIF", callback_data="menu:pif"),
-             InlineKeyboardButton("Help", callback_data="menu:help")],
+             InlineKeyboardButton("Suggested Module", callback_data="menu:module")],
+            [InlineKeyboardButton("Help", callback_data="menu:help")],
         ]
     return InlineKeyboardMarkup(rows)
 
@@ -1435,6 +1442,10 @@ async def menu_callback(update: Update, context: ContextTypes.DEFAULT_TYPE) -> N
                 f"Gagal cari model yang bisa dipakai: {e}" if dev
                 else f"Failed to find usable models: {e}",
                 reply_markup=_menu_keyboard(user.id))
+    elif kind == "module":
+        await _send_module(query.message, dev)
+        await query.edit_message_text(
+            _start_text(user.id), reply_markup=_menu_keyboard(user.id))
     elif kind == "help":
         await query.edit_message_text(
             HELP_TEXT_ID + DEV_HELP_EXTRA if dev else HELP_TEXT_EN,
@@ -1547,6 +1558,36 @@ async def pifpick_callback(update: Update, context: ContextTypes.DEFAULT_TYPE) -
         _start_text(user.id), reply_markup=_menu_keyboard(user.id))
 
 
+
+MODULE_ZIP_B64 = BASE_DIR / "module" / "Arkael-Integrity-Fix-v1.0.zip.b64"
+MODULE_ZIP_NAME = "Arkael-Integrity-Fix-v1.0.zip"
+
+
+async def _send_module(msg, dev: bool) -> None:
+    """Kirim modul saran. Bebas pakai modul lain, ini hanya saran."""
+    if not MODULE_ZIP_B64.exists():
+        await msg.reply_text(
+            "File modul belum ada di bot." if dev else "Module file is not on the bot yet.")
+        return
+    caption = (
+        "Arkael Integrity Fix v1.0 — modul saran saja.\n"
+        "Kalau tidak mau, bebas pakai modul lain.\n"
+        "Flash modul ini, jalankan Aksi-nya, lalu reboot."
+        if dev else
+        "Arkael Integrity Fix v1.0 — suggested module only.\n"
+        "You are free to use another module instead.\n"
+        "Flash it, run its Action, then reboot.")
+    data = base64.b64decode(MODULE_ZIP_B64.read_text())
+    await msg.reply_document(
+        document=io.BytesIO(data), filename=MODULE_ZIP_NAME, caption=caption)
+
+
+async def cmd_module(update: Update, context: ContextTypes.DEFAULT_TYPE) -> None:
+    msg = update.message
+    _track_user(msg.from_user, msg.chat)
+    await _send_module(msg, _is_dev(msg.from_user.id))
+
+
 async def cmd_check(update: Update, context: ContextTypes.DEFAULT_TYPE) -> None:
     msg = update.message
     _track_user(msg.from_user, msg.chat)
@@ -1646,6 +1687,7 @@ COMMANDS_EN = [
     BotCommand("status", "Check hub status"),
     BotCommand("list", "List available keyboxes"),
     BotCommand("pif", "Auto-find usable Pixel model, pif.prop + pif.json"),
+    BotCommand("module", "Download suggested Arkael Integrity Fix module"),
     BotCommand("help", "Show help"),
 ]
 
@@ -1655,6 +1697,7 @@ COMMANDS_ID = [
     BotCommand("status", "Cek status hub"),
     BotCommand("list", "Daftar keybox yang tersedia"),
     BotCommand("pif", "Cari otomatis model Pixel, pif.prop + pif.json"),
+    BotCommand("module", "Download modul saran Arkael Integrity Fix"),
     BotCommand("help", "Tampilkan bantuan"),
     BotCommand("stats", "Status bot (Dev)"),
     BotCommand("users", "Daftar pengguna (Dev)"),
@@ -1683,6 +1726,7 @@ def main() -> None:
     app.add_handler(CommandHandler("keybox", cmd_keybox))
     app.add_handler(CommandHandler("check", cmd_check))
     app.add_handler(CommandHandler("pif", cmd_pif))
+    app.add_handler(CommandHandler(["module", "modul"], cmd_module))
     app.add_handler(CommandHandler("stats", cmd_stats))
     app.add_handler(CommandHandler("users", cmd_users))
     app.add_handler(CallbackQueryHandler(menu_callback, pattern=r"^menu:"))
