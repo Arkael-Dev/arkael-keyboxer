@@ -293,7 +293,7 @@ async def run_tests():
     fb = _RichFakeBot()
 
     # --- mesin hapus otomatis ---
-    check("auto-delete default 5 menit", bot.AUTO_DELETE_SECONDS == 300)
+    check("auto-delete mati, bot tidak hapus pesan", bot.AUTO_DELETE_SECONDS == 0)
     bot._install_autodelete(types.SimpleNamespace(bot=fb))
     recorded = []
     orig_schedule = bot._schedule_delete
@@ -303,20 +303,20 @@ async def run_tests():
 
     bot._schedule_delete = _rec
     await fb.send_message(1, "halo")
-    check("wrap send jadwalkan hapus 300s", recorded == [(1, 101, 300)])
+    check("send tidak jadwalkan hapus", recorded == [])
     recorded.clear()
     await fb.send_photo(1, b"x")
-    check("wrap send_photo jadwalkan hapus", recorded == [(1, 102, 300)])
+    check("send_photo tidak jadwalkan hapus", recorded == [])
     recorded.clear()
     with bot._keep_message():
         await fb.send_message(1, "penting")
     check("keep_message lewati jadwal", recorded == [])
     recorded.clear()
     await fb.edit_message_text("baru", chat_id=1, message_id=101)
-    check("wrap edit jadwalkan hapus ulang", recorded == [(1, 101, 300)])
+    check("edit tidak jadwalkan hapus", recorded == [])
     recorded.clear()
     await fb.edit_message_caption(chat_id=1, message_id=101)
-    check("wrap edit caption True pakai kwargs", recorded == [(1, 101, 300)])
+    check("edit caption tidak jadwalkan hapus", recorded == [])
     bot._schedule_delete = orig_schedule
 
     fb2 = _RichFakeBot()

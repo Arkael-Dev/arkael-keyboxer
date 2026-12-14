@@ -75,10 +75,10 @@ AI_TIMEOUT = int(os.environ.get("AI_TIMEOUT", "30"))
 MAX_LIST = 8
 MAX_DOWNLOADS_PER_DAY = int(os.environ.get("MAX_DL_PER_DAY", "3"))
 
-# Pesan bot terhapus otomatis setelah ini (menit) agar chat tidak penuh.
-# 0 = mati. Diatur lewat env AUTO_DELETE_MINUTES.
-AUTO_DELETE_MINUTES = int(os.environ.get("AUTO_DELETE_MINUTES", "5"))
-AUTO_DELETE_SECONDS = max(0, AUTO_DELETE_MINUTES * 60)
+# Bot TIDAK menghapus pesan (perintah Dev 15 Des 2026). Auto-delete dimatikan
+# total, env lama di VPS diabaikan supaya pesan tidak hilang lagi.
+AUTO_DELETE_MINUTES = 0
+AUTO_DELETE_SECONDS = 0
 
 # ---------------------------------------------------------------- hapus otomatis pesan bot
 _DELETE_TASKS: dict[tuple[int, int], tuple[object, asyncio.Task]] = {}
@@ -626,10 +626,10 @@ def _pif_status(f: dict, dev: bool) -> str:
     model lain Beta-nya aktif dari Google tapi Strong-nya belum terbukti
     (tetap butuh keybox Strong + tes di HP), jadi jangan diklaim Strong."""
     if f.get("DEVICE") == "kodiak" and f.get("ID") == "DP11.261109.008.A1":
-        return ("Bisa dipakai — Terbukti Strong" if dev
-                else "Usable — Proven Strong")
-    return ("Bisa dipakai — Beta aktif, Strong belum terbukti" if dev
-            else "Usable — Active Beta, Strong not proven yet")
+        return ("🟢 Bisa dipakai — Terbukti Strong" if dev
+                else "🟢 Usable — Proven Strong")
+    return ("🟡 Bisa dipakai — Beta aktif, Strong BELUM terbukti" if dev
+            else "🟡 Usable — Active Beta, Strong NOT proven yet")
 
 
 def _pif_summary(f: dict, dev: bool, source: str) -> str:
