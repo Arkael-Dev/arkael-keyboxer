@@ -8,6 +8,7 @@ Groups supported (tag or reply to talk to the bot).
 """
 
 import asyncio
+from concurrent.futures import ThreadPoolExecutor
 import contextlib
 import contextvars
 import io
@@ -679,6 +680,38 @@ def _pick_latest_beta(builds_json: str) -> dict | None:
     return best
 
 
+def _flash_key() -> str:
+    flash = _http_get_text("https://flash.android.com")
+    km = re.search(r"<body data-client-config=[^;]*;([^&]+)&", flash)
+    if not km:
+        raise RuntimeError("kunci Flash Tool tidak ketemu di flash.android.com")
+    return km.group(1)
+
+
+def _pif_for_model(name: str, device: str, sdk: int, key: str):
+    """(field PIF, track) untuk satu model, None bila tidak ada Beta aktif."""
+    body = _http_get_text(
+        "https://content-flashstation-pa.googleapis.com/v1/builds"
+        f"?product={device}_beta&key={key}",
+        referer="https://flash.android.com")
+    build = _pick_latest_beta(body)
+    if not build:
+        return None
+    product = device + "_beta"
+    fields = _pif_normalize({
+        "MANUFACTURER": "Google", "MODEL": name, "BRAND": "google",
+        "PRODUCT": product, "DEVICE": device,
+        "FINGERPRINT": (
+            f"google/{product}/{device}:{build['RELEASE']}/"
+            f"{build['ID']}/{build['INCREMENTAL']}:user/release-keys"),
+        "RELEASE": build["RELEASE"], "ID": build["ID"],
+        "INCREMENTAL": build["INCREMENTAL"], "TYPE": "user",
+        "TAGS": "release-keys", "SECURITY_PATCH": build["SECURITY_PATCH"],
+        "DEVICE_INITIAL_SDK_INT": str(sdk),
+    })
+    return fields, build["TRACK"]
+
+
 def _find_usable_pif(preferred: str = "") -> tuple[dict, str]:
     """Cari otomatis model Pixel yang bisa dipakai dari Google.
 
@@ -693,39 +726,73 @@ def _find_usable_pif(preferred: str = "") -> tuple[dict, str]:
                   if pref == m[1] or pref in m[0].lower()]
         if not models:
             raise RuntimeError("model tidak dikenal: " + preferred)
-    flash = _http_get_text("https://flash.android.com")
-    km = re.search(r"<body data-client-config=[^;]*;([^&]+)&", flash)
-    if not km:
-        raise RuntimeError("kunci Flash Tool tidak ketemu di flash.android.com")
-    key = km.group(1)
+    key = _flash_key()
     errors = []
     for name, device, sdk in models:
         try:
-            body = _http_get_text(
-                "https://content-flashstation-pa.googleapis.com/v1/builds"
-                f"?product={device}_beta&key={key}",
-                referer="https://flash.android.com")
-            build = _pick_latest_beta(body)
+            got = _pif_for_model(name, device, sdk, key)
         except Exception as e:
             errors.append(f"{device}: {e}")
             continue
-        if not build:
-            errors.append(f"{device}: tidak ada Beta aktif")
-            continue
-        product = device + "_beta"
-        fields = _pif_normalize({
-            "MANUFACTURER": "Google", "MODEL": name, "BRAND": "google",
-            "PRODUCT": product, "DEVICE": device,
-            "FINGERPRINT": (
-                f"google/{product}/{device}:{build['RELEASE']}/"
-                f"{build['ID']}/{build['INCREMENTAL']}:user/release-keys"),
-            "RELEASE": build["RELEASE"], "ID": build["ID"],
-            "INCREMENTAL": build["INCREMENTAL"], "TYPE": "user",
-            "TAGS": "release-keys", "SECURITY_PATCH": build["SECURITY_PATCH"],
-            "DEVICE_INITIAL_SDK_INT": str(sdk),
-        })
-        return fields, build["TRACK"]
+        if got:
+            return got
+        errors.append(f"{device}: tidak ada Beta aktif")
     raise RuntimeError("tidak ada model yang bisa dipakai (" + "; ".join(errors[:4]) + ")")
+
+
+_PIF_CACHE: dict = {"ts": 0.0, "items": []}
+PIF_CACHE_SECONDS = 3600
+
+
+def _find_all_usable_pif() -> list:
+    """Semua model yang bisa dipakai, dicari otomatis paralel dari Google.
+
+    Hasil di-cache 1 jam supaya menu cepat. Urutan terbaru di atas.
+    Kembalikan list (field PIF, track).
+    """
+    now = time.time()
+    if _PIF_CACHE["items"] and now - _PIF_CACHE["ts"] < PIF_CACHE_SECONDS:
+        return _PIF_CACHE["items"]
+    key = _flash_key()
+
+    def one(model):
+        try:
+            return _pif_for_model(model[0], model[1], model[2], key)
+        except Exception:
+            log.exception("Cek model %s gagal", model[1])
+            return None
+
+    with ThreadPoolExecutor(max_workers=8) as pool:
+        items = [r for r in pool.map(one, PIXEL_MODELS) if r]
+    if not items:
+        raise RuntimeError("tidak ada model yang bisa dipakai")
+    _PIF_CACHE["ts"] = now
+    _PIF_CACHE["items"] = items
+    return items
+
+
+async def _pif_list_payload(dev: bool):
+    """Teks + tombol daftar semua model yang bisa dipakai."""
+    items = await asyncio.to_thread(_find_all_usable_pif)
+    if dev:
+        text = (f"{len(items)} model Pixel bisa dipakai (dicari otomatis "
+                "dari Google).\nPilih model, atau Otomatis untuk yang terbaru:")
+    else:
+        text = (f"{len(items)} Pixel models are usable (auto-found from "
+                "Google).\nPick a model, or Auto for the newest:")
+    rows = [[InlineKeyboardButton(
+        f"Otomatis: {items[0][0]['MODEL']}" if dev else f"Auto: {items[0][0]['MODEL']}",
+        callback_data="pifpick:auto")]]
+    row = []
+    for fields, _track in items:
+        row.append(InlineKeyboardButton(
+            fields["MODEL"], callback_data=f"pifpick:{fields['DEVICE']}"))
+        if len(row) == 2:
+            rows.append(row)
+            row = []
+    if row:
+        rows.append(row)
+    return text, InlineKeyboardMarkup(rows)
 
 
 async def _send_pif_files(msg, fields: dict, dev: bool, source: str) -> None:
@@ -1325,10 +1392,15 @@ async def menu_callback(update: Update, context: ContextTypes.DEFAULT_TYPE) -> N
             kb = InlineKeyboardMarkup(rows)
         await query.edit_message_text(text, reply_markup=kb)
     elif kind == "pif":
-        await _send_pif_auto(query.message, dev)
-        await query.edit_message_text(
-            _start_text(user.id), reply_markup=_menu_keyboard(user.id)
-        )
+        try:
+            text, kb = await _pif_list_payload(dev)
+            await query.edit_message_text(text, reply_markup=kb)
+        except Exception as e:
+            log.exception("Daftar PIF gagal")
+            await query.edit_message_text(
+                f"Gagal cari model yang bisa dipakai: {e}" if dev
+                else f"Failed to find usable models: {e}",
+                reply_markup=_menu_keyboard(user.id))
     elif kind == "help":
         await query.edit_message_text(
             HELP_TEXT_ID + DEV_HELP_EXTRA if dev else HELP_TEXT_EN,
@@ -1391,12 +1463,54 @@ async def kb_callback(update: Update, context: ContextTypes.DEFAULT_TYPE) -> Non
 
 
 async def cmd_pif(update: Update, context: ContextTypes.DEFAULT_TYPE) -> None:
-    """ /pif [device] — cari otomatis model yang bisa dipakai, kirim prop+json. """
+    """ /pif = daftar semua model bisa dipakai; /pif auto; /pif <device>. """
     msg = update.message
     _track_user(msg.from_user, msg.chat)
     dev = _is_dev(msg.from_user.id)
-    preferred = " ".join(context.args or [])
-    await _send_pif_auto(msg, dev, preferred)
+    preferred = " ".join(context.args or []).strip()
+    if preferred.lower() in ("auto", "otomatis"):
+        await _send_pif_auto(msg, dev)
+        return
+    if preferred:
+        await _send_pif_auto(msg, dev, preferred)
+        return
+    await msg.chat.send_action(ChatAction.TYPING)
+    try:
+        text, kb = await _pif_list_payload(dev)
+    except Exception as e:
+        log.exception("Daftar PIF gagal")
+        await msg.reply_text(
+            f"Gagal cari model yang bisa dipakai: {e}" if dev
+            else f"Failed to find usable models: {e}")
+        return
+    await msg.reply_text(text, reply_markup=kb)
+
+
+async def pifpick_callback(update: Update, context: ContextTypes.DEFAULT_TYPE) -> None:
+    query = update.callback_query
+    await query.answer()
+    user = query.from_user
+    _track_user(user, query.message.chat if query.message else None)
+    dev = _is_dev(user.id)
+    pick = (query.data or "").split(":", 1)[1] if ":" in (query.data or "") else "auto"
+    try:
+        items = await asyncio.to_thread(_find_all_usable_pif)
+    except Exception:
+        items = []
+    got = None
+    if items:
+        got = items[0] if pick == "auto" else next(
+            (it for it in items if it[0]["DEVICE"] == pick), None)
+    if got is None:
+        await _send_pif_auto(query.message, dev, "" if pick == "auto" else pick)
+    else:
+        fields, track = got
+        source = (f"Model yang bisa dipakai: {fields['MODEL']} — {track} (dari Google)"
+                  if dev else
+                  f"Usable model: {fields['MODEL']} — {track} (from Google)")
+        await _send_pif_files(query.message, fields, dev, source)
+    await query.edit_message_text(
+        _start_text(user.id), reply_markup=_menu_keyboard(user.id))
 
 
 async def cmd_check(update: Update, context: ContextTypes.DEFAULT_TYPE) -> None:
@@ -1540,6 +1654,7 @@ def main() -> None:
     app.add_handler(CallbackQueryHandler(menu_callback, pattern=r"^menu:"))
     app.add_handler(CallbackQueryHandler(kbdl_callback, pattern=r"^kbdl:"))
     app.add_handler(CallbackQueryHandler(kb_callback, pattern=r"^kb:"))
+    app.add_handler(CallbackQueryHandler(pifpick_callback, pattern=r"^pifpick:"))
     app.add_handler(MessageHandler(filters.Document.ALL, handle_document))
     app.add_handler(MessageHandler(filters.TEXT & ~filters.COMMAND, handle_text))
     log.info("Arkael Keyboxer jalan (API: %s)", KEYBOX_API_URL)
