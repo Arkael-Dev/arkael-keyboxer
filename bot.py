@@ -195,7 +195,7 @@ HELP_TEXT_EN = (
     "- Send pif.prop / pif.json — decode + convert it\n"
     "- /help — this help\n\n"
     "Recommended: use the Arkael Integrity Fix module, run its Action, "
-    "then reboot. Change fingerprint anytime with /pif here.\n"
+    "no reboot needed. Change fingerprint anytime with /pif here.\n"
     "Free, no payment. Keyboxes are checked every hour; "
     "revoked ones are removed automatically."
 )
@@ -211,7 +211,7 @@ HELP_TEXT_ID = (
     "- Kirim pif.prop / pif.json — decode + ubah formatnya\n"
     "- /help — bantuan ini\n\n"
     "Saran: pakai modul Arkael Integrity Fix, jalankan Aksi-nya, "
-    "lalu reboot. Ganti fingerprint kapan saja pakai /pif di bot ini.\n"
+    "tidak usah reboot. Ganti fingerprint kapan saja pakai /pif di bot ini.\n"
     "Gratis, tanpa bayar. Keybox dicek tiap jam; "
     "yang revoked dihapus otomatis."
 )
@@ -1011,10 +1011,10 @@ def _ai_system_prompt(dev: bool, question: str = "") -> str:
         "custom pif, or say it is not Strong):\n"
         "- Use the Arkael Integrity Fix module by Arkael. Flash the module, "
         "open its Action in KernelSU/Magisk: it installs the embedded Pixel "
-        "fingerprint + keybox, then reboot and check Play Integrity.\n"
+        "fingerprint + keybox. No reboot needed, it just works; then check Play Integrity.\n"
         "- To change the fingerprint, run /pif in this bot, pick a model, "
         "put the pif.prop at /data/adb/pif.prop (edit/replace with MT "
-        "Manager), then reboot.\n"
+        "Manager). No reboot needed.\n"
         "- Pixel 11 Pro XL (kodiak), Pixel 11 Pro (grizzly) and Pixel 11 (cubs) are proven Strong; other "
         "models are usable Beta fingerprints but Strong is not proven yet. "
         "Never claim every model gives Strong.\n\n"
@@ -1662,11 +1662,11 @@ async def _send_module(msg, dev: bool) -> None:
     caption = (
         "Arkael Integrity Fix v1.0 — modul saran saja.\n"
         "Kalau tidak mau, bebas pakai modul lain.\n"
-        "Flash modul ini, jalankan Aksi-nya, lalu reboot."
+        "Flash modul ini, jalankan Aksi-nya. Tidak usah reboot, langsung jalan."
         if dev else
         "Arkael Integrity Fix v1.0 — suggested module only.\n"
         "You are free to use another module instead.\n"
-        "Flash it, run its Action, then reboot.")
+        "Flash it, run its Action. No reboot needed, it just works.")
     data = base64.b64decode(MODULE_ZIP_B64.read_text())
     await msg.reply_document(
         document=io.BytesIO(data), filename=MODULE_ZIP_NAME, caption=caption)
