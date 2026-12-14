@@ -621,6 +621,17 @@ def _build_pif_json(f: dict) -> str:
     return json.dumps(data, indent=2) + "\n"
 
 
+def _pif_status(f: dict, dev: bool) -> str:
+    """Status pakai/Strong. Hanya kodiak DP11 yang terbukti Strong di HP Dev;
+    model lain Beta-nya aktif dari Google tapi Strong-nya belum terbukti
+    (tetap butuh keybox Strong + tes di HP), jadi jangan diklaim Strong."""
+    if f.get("DEVICE") == "kodiak" and f.get("ID") == "DP11.261109.008.A1":
+        return ("Bisa dipakai — Terbukti Strong" if dev
+                else "Usable — Proven Strong")
+    return ("Bisa dipakai — Beta aktif, Strong belum terbukti" if dev
+            else "Usable — Active Beta, Strong not proven yet")
+
+
 def _pif_summary(f: dict, dev: bool, source: str) -> str:
     if dev:
         return (
@@ -629,7 +640,8 @@ def _pif_summary(f: dict, dev: bool, source: str) -> str:
             f"Fingerprint: {f['FINGERPRINT']}\n"
             f"Build: {f['ID']} / {f['INCREMENTAL']}\n"
             f"Android: {f['RELEASE']} | Patch: {f['SECURITY_PATCH']} | "
-            f"SDK awal: {f['DEVICE_INITIAL_SDK_INT']}"
+            f"SDK awal: {f['DEVICE_INITIAL_SDK_INT']}\n"
+            f"Status: {_pif_status(f, dev)}"
         )
     return (
         f"{source}\n\n"
@@ -774,12 +786,16 @@ def _find_all_usable_pif() -> list:
 async def _pif_list_payload(dev: bool):
     """Teks + tombol daftar semua model yang bisa dipakai."""
     items = await asyncio.to_thread(_find_all_usable_pif)
+    lines = [f"{i}. {f['MODEL']} — {_pif_status(f, dev)}"
+             for i, (f, _t) in enumerate(items, 1)]
     if dev:
         text = (f"{len(items)} model Pixel bisa dipakai (dicari otomatis "
-                "dari Google).\nPilih model, atau Otomatis untuk yang terbaru:")
+                "dari Google):\n" + "\n".join(lines)
+                + "\n\nPilih model di tombol bawah, atau Otomatis untuk yang terbaru:")
     else:
         text = (f"{len(items)} Pixel models are usable (auto-found from "
-                "Google).\nPick a model, or Auto for the newest:")
+                "Google):\n" + "\n".join(lines)
+                + "\n\nPick a model below, or Auto for the newest:")
     rows = [[InlineKeyboardButton(
         f"Otomatis: {items[0][0]['MODEL']}" if dev else f"Auto: {items[0][0]['MODEL']}",
         callback_data="pifpick:auto")]]
