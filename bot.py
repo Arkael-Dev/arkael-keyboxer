@@ -1090,15 +1090,18 @@ def _mentioned(msg, bot) -> tuple[bool, str]:
     Ditujukan ke bot bila pesannya me-mention bot, atau membalas pesan bot."""
     username = (getattr(bot, "username", "") or "").lower()
     bot_id = getattr(bot, "id", None)
-    text = msg.text or ""
+    text = msg.text or getattr(msg, "caption", None) or ""
     found = False
-    for e in msg.entities or []:
+    entities = list(msg.entities or []) + list(getattr(msg, "caption_entities", None) or [])
+    for e in entities:
         if e.type == "mention":
             mention = text[e.offset:e.offset + e.length].lower()
             if username and mention == f"@{username}":
                 found = True
         elif e.type == "text_mention" and bot_id and getattr(e, "user", None) and e.user.id == bot_id:
             found = True
+    if not found and username and f"@{username}" in text.lower():
+        found = True
     if not found:
         replied = getattr(msg, "reply_to_message", None)
         if (
@@ -1114,6 +1117,26 @@ def _mentioned(msg, bot) -> tuple[bool, str]:
         text = re.sub(r"@" + re.escape(username), "", text, flags=re.IGNORECASE)
     return True, text.strip()
 
+
+_GROUP_COMMANDS = ("pif", "module", "modul", "keybox", "check", "status",
+                   "list", "help", "start", "bantuan", "strong", "unstrong",
+                   "stats", "users")
+
+
+def _group_addressed(msg, bot) -> tuple[bool, str]:
+    """Di grup bot hanya menanggapi bila ditag, dibalas pesannya, atau
+    teks/caption berisi command bot. File/teks pif biasa tanpa itu
+    diabaikan diam supaya bot tidak spam di grup orang."""
+    mentioned, clean = _mentioned(msg, bot)
+    if mentioned:
+        return True, clean
+    text = msg.text or getattr(msg, "caption", None) or ""
+    username = (getattr(bot, "username", "") or "").lower()
+    for cmd in _GROUP_COMMANDS:
+        pattern = r"(?<!\S)/" + cmd + r"(?:@" + re.escape(username) + r")?(?![\w@])" if username else r"(?<!\S)/" + cmd + r"(?:@\w+)?(?![\w@])"
+        if re.search(pattern, text, flags=re.IGNORECASE):
+            return True, text.strip()
+    return False, text
 
 async def _ai_answer(msg, question: str, dev: bool) -> None:
     await msg.chat.send_action(ChatAction.TYPING)
@@ -1739,11 +1762,14 @@ async def handle_document(update: Update, context: ContextTypes.DEFAULT_TYPE) ->
         return
     # Di grup hanya bila user sudah menekan menu Cek Keybox;
     # di privat, file .xml/.zip langsung dicek.
-    if is_group and not is_pif and not _check_armed(msg.chat.id, msg.from_user.id):
-        return
-    if is_group and is_pif:
-        mentioned, _ = _mentioned(msg, context.bot) if msg.caption else (False, "")
-        if not mentioned and not _check_armed(msg.chat.id, msg.from_user.id):
+    if is_group:
+        addressed, _ = _group_addressed(msg, context.bot)
+        # File pif di grup: hanya bila ditag/dibalas/ada command.
+        # File keybox (.xml/.zip) juga boleh sesudah user menekan
+        # menu Cek Keybox (armed) karena itu permintaan eksplisit.
+        if is_pif and not addressed:
+            return
+        if not is_pif and not addressed and not _check_armed(msg.chat.id, msg.from_user.id):
             return
     if msg.document.file_size and msg.document.file_size > 1_000_000:
         await msg.reply_text(
@@ -1801,7 +1827,7 @@ async def handle_text(update: Update, context: ContextTypes.DEFAULT_TYPE) -> Non
     dev = _is_dev(msg.from_user.id)
     is_group = msg.chat.type in ("group", "supergroup")
     if is_group:
-        mentioned, clean_text = _mentioned(msg, context.bot)
+        mentioned, clean_text = _group_addressed(msg, context.bot)
         if not mentioned:
             return
         if not clean_text:
