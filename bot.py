@@ -1684,8 +1684,8 @@ async def cmd_strong(update: Update, context: ContextTypes.DEFAULT_TYPE) -> None
             "ditandai Terbukti Strong. Status di /pif otomatis berubah.")
 
 
-MODULE_ZIP_B64 = BASE_DIR / "module" / "Arkael-Integrity-Fix-v1.0.zip.b64"
-MODULE_ZIP_NAME = "Arkael-Integrity-Fix-v1.0.zip"
+MODULE_ZIP_B64 = BASE_DIR / "module" / "Arkael-Integrity-Fix-v1.1.zip.b64"
+MODULE_ZIP_NAME = "Arkael-Integrity-Fix-v1.1.zip"
 
 
 async def _send_module(msg, dev: bool) -> None:
@@ -1695,11 +1695,11 @@ async def _send_module(msg, dev: bool) -> None:
             "File modul belum ada di bot." if dev else "Module file is not on the bot yet.")
         return
     caption = (
-        "Arkael Integrity Fix v1.0 — modul saran saja.\n"
+        "Arkael Integrity Fix v1.1 — modul saran saja.\n"
         "Kalau tidak mau, bebas pakai modul lain.\n"
         "Flash modul ini, jalankan Aksi-nya. Tidak usah reboot, langsung jalan."
         if dev else
-        "Arkael Integrity Fix v1.0 — suggested module only.\n"
+        "Arkael Integrity Fix v1.1 — suggested module only.\n"
         "You are free to use another module instead.\n"
         "Flash it, run its Action. No reboot needed, it just works.")
     data = base64.b64decode(MODULE_ZIP_B64.read_text())
