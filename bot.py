@@ -33,7 +33,7 @@ from telegram import (
     Update,
 )
 from telegram.constants import ChatAction
-from telegram.error import BadRequest
+from telegram.error import BadRequest, Forbidden, RetryAfter
 from telegram.ext import (
     Application,
     CallbackQueryHandler,
@@ -221,7 +221,9 @@ HELP_TEXT_ID = (
 DEV_HELP_EXTRA = (
     "\n\nPerintah Dev:\n"
     "/stats — status bot\n"
-    "/users — daftar pengguna (privat & grup)"
+    "/users — daftar pengguna (privat & grup)\n"
+    "/broadcast <teks> — siaran ke semua user privat (atau reply pesan "
+    "yang mau disiarkan dengan /broadcast)"
 )
 
 logging.basicConfig(
@@ -268,6 +270,10 @@ def _load_data() -> dict:
         base["dl_users"] = {}
     if not isinstance(base.get("pif_models"), dict):
         base["pif_models"] = {}
+    if not isinstance(base.get("profiles"), dict):
+        base["profiles"] = {}
+    if not isinstance(base.get("groups"), dict):
+        base["groups"] = {}
     return base
 
 
@@ -1242,6 +1248,149 @@ def _stats_text(dev: bool) -> str:
     )
 
 
+# ---------------------------------------------------------------- broadcast (Dev)
+_BROADCAST_PENDING: dict[str, dict] = {}
+_BROADCAST_TTL = 600  # preview kedaluwarsa 10 menit
+
+
+def _broadcast_targets() -> list[int]:
+    """User yang pernah chat privat dengan bot (bisa di-DM), selain Dev.
+
+    User yang cuma ketemu di grup tidak dikirimi: bot tidak bisa memulai
+    chat privat ke mereka dan broadcast tidak boleh spam grup.
+    """
+    _refresh_data()
+    out = []
+    for uid, prof in (_DATA.get("profiles") or {}).items():
+        if not isinstance(prof, dict) or not prof.get("private"):
+            continue
+        if prof.get("blocked"):
+            continue
+        try:
+            uid_int = int(uid)
+        except (TypeError, ValueError):
+            continue
+        if uid_int != ADMIN_ID:
+            out.append(uid_int)
+    return sorted(out)
+
+
+async def cmd_broadcast(update: Update, context: ContextTypes.DEFAULT_TYPE) -> None:
+    """Dev: /broadcast <teks> atau reply pesan lalu /broadcast.
+
+    Menampilkan preview + tombol konfirmasi dulu; pengiriman baru jalan
+    setelah Dev menekan Kirim. Hanya dari chat privat Dev supaya grup
+    tidak kena spam preview.
+    """
+    msg = update.message
+    _track_user(msg.from_user, msg.chat)
+    if not _is_dev(msg.from_user.id):
+        await msg.reply_text("This command is for the Dev only.")
+        return
+    if msg.chat.type != "private":
+        await msg.reply_text(
+            "Broadcast hanya dari chat privat Dev, tidak di grup.")
+        return
+    text = " ".join(context.args or []).strip()
+    reply = getattr(msg, "reply_to_message", None)
+    if text:
+        payload = {"kind": "text", "text": text}
+        preview = text
+    elif reply is not None:
+        payload = {"kind": "copy", "from_chat_id": msg.chat.id,
+                   "message_id": reply.message_id}
+        preview = (getattr(reply, "text", None)
+                   or getattr(reply, "caption", None)
+                   or "[pesan media/file yang di-reply]")
+    else:
+        await msg.reply_text(
+            "Cara broadcast (Dev):\n"
+            "- /broadcast <teks>\n"
+            "- reply pesan yang mau disiarkan, lalu kirim /broadcast")
+        return
+    targets = _broadcast_targets()
+    if not targets:
+        await msg.reply_text(
+            "Belum ada user privat tercatat, tidak ada tujuan broadcast.")
+        return
+    token = secrets.token_urlsafe(8)
+    payload["created"] = time.time()
+    _BROADCAST_PENDING[token] = payload
+    shown = preview if len(preview) <= 1000 else preview[:1000] + "..."
+    kb = InlineKeyboardMarkup([[
+        InlineKeyboardButton("Kirim", callback_data=f"bc:yes:{token}"),
+        InlineKeyboardButton("Batal", callback_data=f"bc:no:{token}"),
+    ]])
+    await msg.reply_text(
+        f"Preview broadcast ke {len(targets)} user privat:\n\n{shown}\n\n"
+        "Tekan Kirim untuk menyiarkan, Batal untuk membatalkan.",
+        reply_markup=kb)
+
+
+async def _broadcast_send(bot, payload: dict, targets: list[int]) -> tuple[int, int]:
+    """Kirim broadcast satu-satu dengan jeda; kembalikan (terkirim, gagal)."""
+    sent = failed = 0
+    for uid in targets:
+        for attempt in (1, 2):
+            try:
+                if payload["kind"] == "text":
+                    await bot.send_message(chat_id=uid, text=payload["text"])
+                else:
+                    await bot.copy_message(
+                        chat_id=uid,
+                        from_chat_id=payload["from_chat_id"],
+                        message_id=payload["message_id"])
+                sent += 1
+                break
+            except RetryAfter as e:
+                if attempt == 2:
+                    failed += 1
+                    break
+                await asyncio.sleep(float(getattr(e, "retry_after", 1)) + 1)
+            except Forbidden:
+                # User memblokir bot: tandai supaya broadcast berikutnya
+                # tidak mencoba lagi.
+                prof = (_DATA.get("profiles") or {}).get(str(uid))
+                if isinstance(prof, dict):
+                    prof["blocked"] = True
+                    _save_data()
+                failed += 1
+                break
+            except Exception:
+                log.exception("Broadcast gagal ke %s", uid)
+                failed += 1
+                break
+        await asyncio.sleep(0.05)
+    return sent, failed
+
+
+async def broadcast_callback(update: Update, context: ContextTypes.DEFAULT_TYPE) -> None:
+    query = update.callback_query
+    await query.answer()
+    if not _is_dev(query.from_user.id):
+        return
+    parts = (query.data or "").split(":", 2)
+    if len(parts) != 3:
+        return
+    action, token = parts[1], parts[2]
+    payload = _BROADCAST_PENDING.pop(token, None)
+    if payload is None or time.time() - payload.get("created", 0) > _BROADCAST_TTL:
+        await query.edit_message_text(
+            "Preview broadcast sudah kedaluwarsa. Ulangi /broadcast.")
+        return
+    if action != "yes":
+        await query.edit_message_text("Broadcast dibatalkan.")
+        return
+    targets = _broadcast_targets()
+    await query.edit_message_text(
+        f"Mengirim broadcast ke {len(targets)} user privat...")
+    sent, failed = await _broadcast_send(context.bot, payload, targets)
+    await query.edit_message_text(
+        f"Broadcast selesai: {sent} terkirim, {failed} gagal "
+        f"(dari {len(targets)} user privat).")
+
+
+
 async def cmd_start(update: Update, context: ContextTypes.DEFAULT_TYPE) -> None:
     msg = update.message
     _track_user(msg.from_user, msg.chat)
@@ -1873,6 +2022,7 @@ COMMANDS_ID = [
     BotCommand("help", "Tampilkan bantuan"),
     BotCommand("stats", "Status bot (Dev)"),
     BotCommand("users", "Daftar pengguna (Dev)"),
+    BotCommand("broadcast", "Siaran ke semua user privat (Dev)"),
 ]
 
 
@@ -1902,6 +2052,8 @@ def main() -> None:
     app.add_handler(CommandHandler(["strong", "unstrong"], cmd_strong))
     app.add_handler(CommandHandler("stats", cmd_stats))
     app.add_handler(CommandHandler("users", cmd_users))
+    app.add_handler(CommandHandler("broadcast", cmd_broadcast))
+    app.add_handler(CallbackQueryHandler(broadcast_callback, pattern=r"^bc:"))
     app.add_handler(CallbackQueryHandler(menu_callback, pattern=r"^menu:"))
     app.add_handler(CallbackQueryHandler(kbdl_callback, pattern=r"^kbdl:"))
     app.add_handler(CallbackQueryHandler(kb_callback, pattern=r"^kb:"))
