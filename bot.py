@@ -373,6 +373,8 @@ def _api_request(path: str, method: str = "GET") -> tuple[int, bytes]:
 
 def _api_status() -> dict | None:
     code, body = _api_request("/api/status")
+    if code == 503:
+        return {"_maintenance": True}
     if code != 200:
         return None
     try:
@@ -952,6 +954,8 @@ def _status_text(status: dict | None, dev: bool) -> str:
             "Keybox Hub — OFFLINE 🔴\n\n"
             "The API is unreachable. Please try again later."
         )
+    if status.get("_maintenance"):
+        return "Keybox Hub — MAINTENANCE 🟡\n\nServer hub sedang maintenance, bukan bot yang mati. Coba lagi nanti." if dev else "Keybox Hub — MAINTENANCE 🟡\n\nThe hub server is under maintenance. Please try again later."
     strong = status.get("strong_count", 0)
     device = status.get("device_count", 0)
     revoked = status.get("banned_count", 0)
